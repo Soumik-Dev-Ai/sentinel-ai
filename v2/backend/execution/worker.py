@@ -122,6 +122,8 @@ def _probe_version(binary: str, flag: str = "--version") -> str | None:
             timeout=3,
             check=False,
         )
+        if proc.returncode != 0:
+            return None
         line = (proc.stdout or proc.stderr or "").strip().splitlines()
         return line[0][:120] if line else None
     except Exception:
@@ -146,12 +148,19 @@ def probe_runtime_capabilities(
                 reason=f"runtime_unavailable:{name}",
             )
             continue
-        ver = _probe_version(exe) if include_versions else None
+        ver = _probe_version(exe) if (include_versions or name == "rust") else None
+        if name == "rust" and ver is None:
+            caps[name] = RuntimeCapability(
+                runtime=name,
+                available=False,
+                reason=f"runtime_unavailable:{name}",
+            )
+            continue
         caps[name] = RuntimeCapability(
             runtime=name,
             available=True,
             executable=exe,
-            version=ver,
+            version=ver if include_versions else None,
         )
     return caps
 
@@ -183,11 +192,15 @@ def build_sanitized_env(scratch_dir: Path, runtime: RuntimeName | None = None) -
         env["GOCACHE"] = go_cache
         env["GOTMPDIR"] = scratch_str
     if runtime == "rust":
-        for key, subdir in (("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")):
+        for key, subdir in (
+            ("RUSTUP_HOME", ".rustup"),
+            ("CARGO_HOME", ".cargo"),
+            ("RUSTUP_TOOLCHAIN", ""),
+        ):
             val = os.environ.get(key)
             if val:
                 env[key] = val
-            else:
+            elif subdir:
                 candidate = Path.home() / subdir
                 if candidate.is_dir():
                     env[key] = str(candidate)
