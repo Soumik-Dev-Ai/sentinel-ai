@@ -87,7 +87,7 @@ RUNTIME_SPECS: dict[RuntimeName, RuntimeSpec] = {
     "c": RuntimeSpec("c", "main.c", "gcc", None, apply_rlimit_as=True),
     "cpp": RuntimeSpec("cpp", "main.cpp", "g++", None, apply_rlimit_as=True),
     "go": RuntimeSpec("go", "main.go", "go", None, apply_rlimit_as=False),
-    "rust": RuntimeSpec("rust", "main.rs", "rustc", None, apply_rlimit_as=True),
+    "rust": RuntimeSpec("rust", "main.rs", "rustc", None, apply_rlimit_as=False),
 }
 
 EXT_RUNTIME_MAP: dict[str, RuntimeName] = {

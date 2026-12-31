@@ -154,7 +154,10 @@ def test_shared_compile_run_deadline_and_missing_runtime_refusal(tmp_path: Path)
     # Unavailable runtime refuses cleanly (never falls back to host python).
     caps = probe_runtime_capabilities(include_versions=False)
     service = _service(tmp_path)
-    pol = ExecutionPolicy(isolation=IsolationPolicy(require_isolation=False))
+    pol = ExecutionPolicy(
+        isolation=IsolationPolicy(require_isolation=False),
+        resource_limits=ResourceLimits(wall_timeout_s=30.0, cpu_seconds=30),
+    )
     ws = tmp_path / "ws_poly"
     ws.mkdir()
 
@@ -211,7 +214,10 @@ def test_compile_error_vs_runtime_error_separation(
 
     monkeypatch.setattr(worker_mod, "run_bounded_process", _compile_fails)
     svc = _service(tmp_path)
-    pol = ExecutionPolicy(isolation=IsolationPolicy(require_isolation=False))
+    pol = ExecutionPolicy(
+        isolation=IsolationPolicy(require_isolation=False),
+        resource_limits=ResourceLimits(wall_timeout_s=30.0, cpu_seconds=30),
+    )
     manifest = WorkspaceManifest(
         run_id="r-c", attempt_id="a1", runtime="c", entry_point="main.c", sources=["main.c"]
     )
