@@ -47,7 +47,7 @@ export function resolveTransportConfig(env?: ResolveEnv): TransportConfig {
   const proto = env?.locationProtocol ?? (hasWindow ? window.location.protocol : "http:");
   const host = env?.locationHost ?? (hasWindow ? window.location.host : "localhost:5173");
   if (host === "sentinel-ai-private.vercel.app") {
-    const apiBase = "https://soumik041-sentinel-ai.hf.space";
+    const apiBase = "https://172.198.142.166.sslip.io";
     const wsUrl = `${httpToWs(apiBase)}/ws/run`;
     if ((explicitHttp && explicitHttp !== apiBase) || (explicitWs && explicitWs !== wsUrl)) {
       throw new Error("Unexpected hosted Sentinel endpoint");

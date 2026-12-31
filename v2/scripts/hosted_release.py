@@ -18,7 +18,7 @@ import httpx
 from playwright.async_api import async_playwright, expect
 
 UI = "https://sentinel-ai-private.vercel.app"
-API = "https://soumik041-sentinel-ai.hf.space"
+API = "https://172.198.142.166.sslip.io"
 WS = API.replace("https:", "wss:") + "/ws/run"
 STATUS = "/api/evaluations/status?compact=true"
 HISTORY = "/api/history?limit=10"
