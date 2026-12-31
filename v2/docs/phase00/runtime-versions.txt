@@ -1,0 +1,4 @@
+Python 3.12.0
+uv 0.11.19
+Node 24.16.0
+Dependency versions are pinned in v2/uv.lock.

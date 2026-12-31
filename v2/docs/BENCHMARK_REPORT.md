@@ -1,3 +1,5 @@
+> Historical outcomes and cost estimates below are unverified. See phase00/historical-baseline.json for preserved checksums and discrepancies.
+
 # Sentinel AI 2.0 — Evaluation Lab Benchmark Report
 
 ## 1. Executive Summary & Headline Benchmark Metrics

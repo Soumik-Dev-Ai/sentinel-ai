@@ -1,0 +1,9 @@
+...                                                                      [100%]
+============================ slowest 10 durations =============================
+0.56s call     backend/tests/performance/test_baseline.py::test_memory_cold_and_warm
+0.03s call     backend/tests/performance/test_baseline.py::test_event_volume_and_workspace_fixture
+0.03s setup    backend/tests/performance/test_baseline.py::test_memory_cold_and_warm
+0.01s setup    backend/tests/performance/test_baseline.py::test_event_volume_and_workspace_fixture
+0.01s call     backend/tests/performance/test_baseline.py::test_provider_call_fixture
+
+(4 durations < 0.005s hidden.  Use -vv to show these durations.)

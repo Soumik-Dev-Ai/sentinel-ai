@@ -1,5 +1,7 @@
 # Sentinel AI 2.0 — Implementation Roadmap & Execution History
 
+For current work, use the [V2 implementation plan](roadmap/plan.md) and [task checklist](roadmap/todo.md). The five phases below describe the original architecture and use a separate numbering system.
+
 ## 1. Roadmap Architecture & Execution Phasing
 
 This document records the standalone technical implementation roadmap of Sentinel AI 2.0, detailing the exact engineering steps, component files, and verification milestones executed across its 5 architectural phases:

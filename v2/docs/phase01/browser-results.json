@@ -1,0 +1,11 @@
+{
+  "browser": "Microsoft Edge, headless Playwright",
+  "server": "Vite on loopback port 5175",
+  "strict_mode_single_start": true,
+  "disconnect_before_and_after_event": true,
+  "manual_retry": true,
+  "stale_event_ignored": true,
+  "failed_completion_preserved": true,
+  "explicit_demo_label": true,
+  "demo_exit": true
+}

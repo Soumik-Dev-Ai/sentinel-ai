@@ -1,0 +1,1 @@
+{"reopen": {"warmup_ms": 24.895, "samples_ms": [36.299, 57.475, 38.434, 44.872, 96.912], "median_ms": 44.872}, "managed": {"warmup_ms": 59.3, "samples_ms": [6.012, 5.187, 8.651, 3.871, 3.759], "median_ms": 5.187}, "add_during_blocked_remote_ms": 7.562}

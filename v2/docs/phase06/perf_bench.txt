@@ -1,0 +1,26 @@
+[
+  {
+    "size": 0,
+    "insert_median_ms": 6.246,
+    "reopen_ms": 38.22,
+    "recall_ms": 2.571
+  },
+  {
+    "size": 100,
+    "insert_median_ms": 3.485,
+    "reopen_ms": 60.84,
+    "recall_ms": 3.859
+  },
+  {
+    "size": 1000,
+    "insert_median_ms": 4.149,
+    "reopen_ms": 690.45,
+    "recall_ms": 9.934
+  },
+  {
+    "size": 5000,
+    "insert_median_ms": 4.628,
+    "reopen_ms": 2358.63,
+    "recall_ms": 32.541
+  }
+]

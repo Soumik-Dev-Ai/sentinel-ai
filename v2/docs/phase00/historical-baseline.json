@@ -1,0 +1,50 @@
+{
+  "baseline_commit": "7c3056a",
+  "python": "3.12.0 (tags/v3.12.0:0fb18b0, Oct  2 2023, 13:03:39) [MSC v.1935 64 bit (AMD64)]",
+  "platform": "Windows-11-10.0.26300-SP0",
+  "files": {
+    "goal_10_no_sc.json": "f525872be232b4554d4ac09bfbc071d3ffbd4c9a3c0e96d35fdf4f069a636270",
+    "goal_10_with_sc.json": "5a797f8e2079975f052beb74a0a6f17f4a95976595c249e674a64107f11225b8",
+    "goal_11_no_sc.json": "c79dfd37de084604c98a9102fa4272d2c6856fbcbdaeb9d40effb30e422e1fee",
+    "goal_11_with_sc.json": "3aa6cb05e7fdf3fed35a4161d353e4d041e62dff7fcb543ed300b525c87cfbd6",
+    "goal_12_no_sc.json": "4bedc6216f92ae9e131a945eb21b83008d94f2935cf1a92aea9e70adba456818",
+    "goal_12_with_sc.json": "5a2723f33912c8cdab2a3df4b8bcb501a4bac45c3ee7377c265e0a5d2ac4c3b4",
+    "goal_1_no_sc.json": "9e1c94846c10a30f52077197bd4652752b7011911140f223c688f07eeb1f7fbf",
+    "goal_1_with_sc.json": "66cbf3a292ee0bae2b2f7f023edcccf62b434d9d218cd6e821bd9e09678c4386",
+    "goal_2_no_sc.json": "34ca21bfec345ec62a8d64951d52d94386a44d216e5abba1a291ee1d676c1619",
+    "goal_2_with_sc.json": "7a8800ff2ba7aba9a04981bb4026a5a4d6b157cebfcc29a7e8f32192a1a87293",
+    "goal_3_no_sc.json": "f950a15997fda6781844c108cae35e8a101195f7be20d976358dccd4353ffcf0",
+    "goal_3_with_sc.json": "1cc634a12d0bad031e857e1d0c6e78b0bec3fd4947997391c9bc3c22c5ecc1a7",
+    "goal_4_no_sc.json": "df69ed11672ef7ea69363283692669d4cd5400c7c2e81ee64f6bc4322200a4bf",
+    "goal_4_with_sc.json": "b86efa1fdba3eb6497ec2b56cc44756898a7d252b9741c3a4edd52369557de33",
+    "goal_5_no_sc.json": "a54fa71d43cb4625ec9a076a984fdc9edd5a0887fc2eca266c91721ed5dcce60",
+    "goal_5_with_sc.json": "94d81d22ad8b12a9bc50b893dbab72cb59cd2418ab50b30034a97061a1186112",
+    "goal_6_no_sc.json": "e15558d40a691a1e7be3f2dfcea1a960bc89189cc48f21653f88c3fa412f1c2e",
+    "goal_6_with_sc.json": "17578da4ee1f1a52ac64eb664c8709286f84529cdd5034f153e4049d693572ba",
+    "goal_7_no_sc.json": "3de5d9346b13b02c2d6a76336d76f3a8cebb9305fcc40509d5e25c10da72c34e",
+    "goal_7_with_sc.json": "50357d9f4c82e3d2f8d9ff62230414c0451a6e11338313725f0f7ca26092e8a2",
+    "goal_8_no_sc.json": "911bbc9c91106bda0025446afa559b443916afe7cf5952253ff6ad9d00b68339",
+    "goal_8_with_sc.json": "fe47e933a96a7098f29604757a65b7bbdcb2f4c7857811a4eb315eb92adcaa23",
+    "goal_9_no_sc.json": "64a58314ad99356c1dfae38d7b94f6bceb9787cc184f3f9a2bfb87d25c91e51c",
+    "goal_9_with_sc.json": "24d75b9fcbaa649fcf464beff6f712830f257538dc7807a60fdc650d9d418e60",
+    "summary.json": "faf0bdb4ed20e5faa694cf3d4a6d3b511b7cb8884c318287b7f3d295e39a9265"
+  },
+  "metrics": {
+    "False": {
+      "count": 12,
+      "reported_success": 9,
+      "mean_seconds": 48.21595563491186
+    },
+    "True": {
+      "count": 12,
+      "reported_success": 12,
+      "mean_seconds": 79.10820998748143
+    }
+  },
+  "limitations": [
+    "Historical outcomes are unverified",
+    "CSV task reported missing data.csv",
+    "Successful records contain failed subtasks",
+    "Cost fields absent"
+  ]
+}

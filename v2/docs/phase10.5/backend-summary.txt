@@ -1,0 +1,15 @@
+Required test coverage of 85.0% reached. Total coverage: 85.61%
+============================= slowest 6 durations =============================
+21.25s call     backend/tests/unit/test_phase105.py::test_default_benchmark_acceptance_matrix
+8.26s call     backend/tests/integration/test_benchmark_harness.py::test_trusted_fixtures_known_good_vs_known_bad_and_missing_setup
+7.45s call     backend/tests/integration/test_memory_durable_and_incremental.py::test_two_writer_concurrency_warm_reload_and_5k_insertion_perf
+6.54s call     backend/tests/integration/test_benchmark_harness.py::test_serial_vs_bounded_parallel_eval_baseline
+6.26s call     backend/tests/integration/test_worker_limits.py::test_tools_executor_pipeline_and_cli_use_unified_service
+5.27s call     backend/tests/unit/test_verification_checks.py::test_valid_multifile_with_hidden_tests_outside_workspace
+=========================== short test summary info ===========================
+SKIPPED [1] backend\tests\e2e\test_e2e_runner.py:47: E2E tests require HEVA_E2E=1 (slow, may need real API)
+SKIPPED [1] backend\tests\e2e\test_merciless_e2e.py:211: GCC not installed in local environment
+SKIPPED [1] backend\tests\e2e\test_merciless_e2e.py:232: GCC not installed in local environment
+SKIPPED [1] backend\tests\e2e\test_merciless_e2e.py:241: GCC not installed in local environment
+SKIPPED [1] backend\tests\e2e\test_merciless_e2e.py:261: GCC not installed in local environment
+317 passed, 5 skipped in 168.48s (0:02:48)

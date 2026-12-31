@@ -168,74 +168,49 @@ Measured on the standardized 12-task Evaluation Lab benchmark suite (`eval_17918
 | **Average Subtask Steps** | **2.75** | **2.75** | Optimal plan density |
 | **Average Token Cost** | **$0.014** | **$0.023** | Nominal cost for guaranteed correctness |
 
-*See [`docs/BENCHMARK_REPORT.md`](./Sentinel%20AI/docs/BENCHMARK_REPORT.md) for full individual trace logs, error distributions, and timing breakdowns.*
+*See [`v2/docs/BENCHMARK_REPORT.md`](./v2/docs/BENCHMARK_REPORT.md) and [`v2/docs/phase07/README.md`](./v2/docs/phase07/README.md) for benchmark reports and suite specifications.*
 
 ---
 
 ## 🚀 Getting Started
 
 ### 1. Prerequisites
-- **Python:** 3.11 or 3.12
-- **Node.js:** v18.0.0 or higher (v20+ recommended)
-- **Compilers (Optional for Polyglot execution):** `gcc`, `g++`, `golang-go`, `rustc`
-- **LLM API Key:** At least one free API key from [Groq](https://console.groq.com/), [NVIDIA NIM](https://build.nvidia.com/), [OpenRouter](https://openrouter.ai/), or [OpenAI](https://platform.openai.com/).
+- **Python:** 3.12+
+- **Node.js:** v24+ (React 19, Vite 8, Tailwind CSS 4)
+- **Compilers (Optional locally; preinstalled in `v2/Dockerfile.worker`):** `gcc`, `g++`, `golang-go`, `rustc`
 
 ---
 
-### 2. Quick Installation
+### 2. Quick Installation & Local Dev
 
 ```bash
-# Clone the repository
-git clone https://github.com/Soumik-Dev-Ai/sentinel-ai.git
-cd sentinel-ai/v2
-
-# Set up Python virtual environment
-python -m venv .venv
-# Windows:
-.\.venv\Scripts\activate
-# Linux/macOS:
-source .venv/bin/activate
-
-# Install backend dependencies
-pip install -r requirements.txt
-
-# Configure environment variables
+cd v2
 cp .env.example .env
-# Edit .env and paste your API keys (e.g., GROQ_API_KEY=your_key_here)
-```
+uv sync --locked --all-extras --python 3.12
 
----
-
-### 3. Running Locally
-
-#### Start Backend (FastAPI + WebSockets)
-```bash
+# Terminal 1: FastAPI API & WebSocket server on port 8000
 uvicorn backend.server.server:app --reload --port 8000
-```
-*Health check endpoint:* `http://localhost:8000/health`  
-*WebSocket streaming endpoint:* `ws://localhost:8000/ws/run`
 
-#### Start Frontend (React + Vite)
-```bash
-cd frontend
-npm install
-npm run dev
+# Terminal 2: React + Vite dev server on port 5173 (proxies /api, /health, /ws -> 8000)
+cd frontend && npm ci && npm run dev
 ```
-*Open [http://localhost:5173](http://localhost:5173) in your browser.*
+- **Health check:** `GET http://127.0.0.1:8000/health` -> `{"status":"ok","version":"2.0"}`
+- **Gradio alternative entrypoint:** `python app.py` (inside `v2/`)
 
 ---
 
-### 4. Docker Deployment
-
-Sentinel AI includes a production-ready `Dockerfile` equipped with Python 3.12, Golang, GCC/G++, Rustc, and Node.js:
+### 3. Container Deployment
 
 ```bash
-# Build Docker image
-docker build -t sentinel-ai:2.0 .
+cd v2
+# API + compiled frontend image ($PORT / default 7860)
+docker build -t sentinel-ai-api:2.0 -f Dockerfile .
 
-# Run container
-docker run -p 8000:8000 -p 7860:7860 --env-file .env sentinel-ai:2.0
+# Isolated polyglot worker image (UID 65534, zero API secrets)
+docker build -t sentinel-worker:latest -f Dockerfile.worker .
 ```
+
+See [`v2/docs/OPERATIONS.md`](./v2/docs/OPERATIONS.md) and [`v2/docs/RELEASE.md`](./v2/docs/RELEASE.md) for alerts, verification gates, and rollback runbooks.
 
 ---
 

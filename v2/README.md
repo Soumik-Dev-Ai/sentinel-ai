@@ -1,3 +1,7 @@
+> Historical benchmark outcomes and dollar estimates are unverified. See docs/BENCHMARK_REPORT.md.
+
+[Phase 10.5 status](docs/phase10.5/README.md) · [V2 implementation plan](docs/roadmap/plan.md) · [Progress and next tasks](docs/roadmap/todo.md)
+
 <div align="center">
 
 # 🛡️ Sentinel AI 2.0
@@ -168,74 +172,71 @@ Measured on the standardized 12-task Evaluation Lab benchmark suite (`eval_17918
 | **Average Subtask Steps** | **2.75** | **2.75** | Optimal plan density |
 | **Average Token Cost** | **$0.014** | **$0.023** | Nominal cost for guaranteed correctness |
 
-*See [`docs/BENCHMARK_REPORT.md`](./Sentinel%20AI/docs/BENCHMARK_REPORT.md) for full individual trace logs, error distributions, and timing breakdowns.*
+*See [`docs/BENCHMARK_REPORT.md`](./docs/BENCHMARK_REPORT.md) and [`docs/phase07/README.md`](./docs/phase07/README.md) for verified benchmark reports and suite specifications.*
 
 ---
 
 ## 🚀 Getting Started
 
 ### 1. Prerequisites
-- **Python:** 3.11 or 3.12
-- **Node.js:** v18.0.0 or higher (v20+ recommended)
-- **Compilers (Optional for Polyglot execution):** `gcc`, `g++`, `golang-go`, `rustc`
-- **LLM API Key:** At least one free API key from [Groq](https://console.groq.com/), [NVIDIA NIM](https://build.nvidia.com/), [OpenRouter](https://openrouter.ai/), or [OpenAI](https://platform.openai.com/).
+- **Python:** 3.12+ (`uv sync --locked --all-extras --python 3.12` or `pip install -r requirements.txt`)
+- **Node.js:** v24+ (React 19, Vite 8, Tailwind CSS 4)
+- **Compilers (Optional locally; preinstalled in `Dockerfile.worker`):** `gcc`, `g++`, `golang-go`, `rustc`
+- **LLM API Key:** Configure placeholder `.env.example` keys before running live providers (offline CI/tests require zero external keys).
 
 ---
 
 ### 2. Quick Installation
 
 ```bash
-# Clone the repository
-git clone https://github.com/Soumik-Dev-Ai/sentinel-ai.git
-cd sentinel-ai/v2
-
-# Set up Python virtual environment
-python -m venv .venv
-# Windows:
-.\.venv\Scripts\activate
-# Linux/macOS:
-source .venv/bin/activate
-
-# Install backend dependencies
-pip install -r requirements.txt
-
-# Configure environment variables
+cd v2
 cp .env.example .env
-# Edit .env and paste your API keys (e.g., GROQ_API_KEY=your_key_here)
+
+# Option A (Recommended): uv locked environment
+uv sync --locked --all-extras --python 3.12
+
+# Option B: standard virtualenv + pip
+python -m venv .venv
+pip install -r requirements.txt
 ```
 
 ---
 
-### 3. Running Locally
+### 3. Running Locally (FastAPI vs Gradio)
 
-#### Start Backend (FastAPI + WebSockets)
+#### Option A: FastAPI Backend (`port 8000`) + Vite Frontend (`port 5173`)
 ```bash
+# Terminal 1 (Backend API + WebSockets on 8000)
 uvicorn backend.server.server:app --reload --port 8000
-```
-*Health check endpoint:* `http://localhost:8000/health`  
-*WebSocket streaming endpoint:* `ws://localhost:8000/ws/run`
 
-#### Start Frontend (React + Vite)
-```bash
-cd frontend
-npm install
-npm run dev
+# Terminal 2 (Frontend dev server proxying /api, /health, /ws -> 8000)
+cd frontend && npm ci && npm run dev
 ```
-*Open [http://localhost:5173](http://localhost:5173) in your browser.*
+- **Health check:** `GET http://127.0.0.1:8000/health` -> `{"status":"ok","version":"2.0"}`
+- **Metrics / Alerts:** `http://127.0.0.1:8000/api/metrics` and `/api/alerts`
+- **WebSocket:** `ws://127.0.0.1:8000/ws/run`
+- **UI:** `http://localhost:5173`
+
+#### Option B: Standalone Gradio Space Entrypoint (`app.py`)
+```bash
+python app.py
+```
+Starts the standalone Gradio showcase UI independently of the FastAPI + React WebSocket stack.
 
 ---
 
-### 4. Docker Deployment
-
-Sentinel AI includes a production-ready `Dockerfile` equipped with Python 3.12, Golang, GCC/G++, Rustc, and Node.js:
+### 4. Container & Worker Images (`Dockerfile` & `Dockerfile.worker`)
 
 ```bash
-# Build Docker image
-docker build -t sentinel-ai:2.0 .
+# Build minimal non-root API + compiled Vite frontend image (uses $PORT or 7860)
+docker build -t sentinel-ai-api:2.0 -f Dockerfile .
+docker run -p 7860:7860 --env-file .env sentinel-ai-api:2.0
 
-# Run container
-docker run -p 8000:8000 -p 7860:7860 --env-file .env sentinel-ai:2.0
+# Build isolated polyglot worker image (GCC/G++/Rust/Go/Node, UID 65534, zero API secrets)
+docker build -t sentinel-worker:latest -f Dockerfile.worker .
 ```
+
+See [Operations Runbook](./docs/OPERATIONS.md) and [Release & Recovery](./docs/RELEASE.md) for health checks, alert families, and restore procedures.
 
 ---
 
