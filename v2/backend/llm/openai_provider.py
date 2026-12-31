@@ -1,208 +1,460 @@
+"""OpenAI-compatible provider with shared clients, streaming, and single deadlines."""
+
 from __future__ import annotations
+
+import contextlib
+import inspect
 import json
+import threading
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
 from backend import config
 from backend.llm.contracts import Provider, Reply
+from backend.llm.health import ClientKey, credential_fingerprint
+
+if TYPE_CHECKING:
+    from backend.llm.health import ProviderClientRegistry
+
+
+def _emit_stream_delta(
+    cb: Any,
+    kind: str,
+    delta: str,
+    call_id: str | None = None,
+) -> None:
+    if cb is None or not delta:
+        return
+    if call_id is not None:
+        try:
+            sig = inspect.signature(cb)
+            if len(sig.parameters) >= 3 or any(
+                p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()
+            ):
+                cb(kind, delta, call_id)
+                return
+        except (ValueError, TypeError):
+            pass
+    cb(kind, delta)
+
 
 class OpenAIProvider(Provider):
+    """OpenAI-compatible chat provider sharing clients and catalogs via registry."""
+
     BASE_URL: str | None = None
     _base_url: str | None = None
 
-    def __init__(self, api_key: str = "", reasoning_type: str = "advanced", max_tokens: int = 4096):
+    def __init__(
+        self,
+        api_key: str = "",
+        reasoning_type: str = "advanced",
+        max_tokens: int | None = 4096,
+        client_registry: ProviderClientRegistry | None = None,
+        config_version: str | None = None,
+    ) -> None:
         self._api_key = api_key
         self._reasoning_type = reasoning_type
-        self._model = None
+        self._model: str | None = None
         self._max_tokens = max_tokens
-        self._client = None
+        self._client: Any = None
         self._client_attempted = False
+        self._client_registry = client_registry
+        self._config_version = config_version or getattr(config, "PROVIDER_CONFIG_VERSION", "v1")
         self._resolved_at: float = 0.0
         self._known_models: set[str] = set()
         self._dead_models: set[str] = set()
+        self._fallback_models: list[str] = []
         self._last_model_diff: dict[str, list[str]] = {"added": [], "removed": []}
 
-    def _ensure_client(self) -> None:
-        """Lazily build the OpenAI client on first use (avoids slow SSL/head-of-line at init)."""
-        if self._client is not None or self._client_attempted:
-            return
-        self._client_attempted = True
-        if self._api_key:
-            try:
-                from openai import OpenAI
-                from backend import config
-                self._client = OpenAI(
-                    api_key=self._api_key,
-                    base_url=self._base_url or self.BASE_URL,
-                    timeout=getattr(config, "PROVIDER_CALL_TIMEOUT_SECONDS", 35),
-                )
-            except ImportError:
-                pass
+    @property
+    def name(self) -> str:
+        return "openai"
 
     @property
-    def name(self) -> str: return "openai"
-        
-    def _resolve_dynamic_model(self, force: bool = False) -> str:
+    def endpoint(self) -> str:
+        return self._base_url or self.BASE_URL or "https://api.openai.com/v1"
+
+    @property
+    def credential_scope(self) -> tuple[str, str]:
+        return (self.name, credential_fingerprint(self._api_key))
+
+    @property
+    def is_configured(self) -> bool:
+        return bool((self._api_key or "").strip()) or self._client is not None
+
+    def _client_key(self) -> ClientKey:
+        return (
+            self.name,
+            self.endpoint,
+            credential_fingerprint(self._api_key),
+            self._config_version,
+        )
+
+    def _ensure_client(self) -> None:
+        """Lazily obtain or share the SDK client (skips when unconfigured)."""
+        if self._client is not None:
+            return
+        if not (self._api_key or "").strip():
+            self._client_attempted = True
+            if self._client_registry is not None:
+                self._client_registry.note_skipped_unconfigured()
+            return
+
+        def _build() -> Any:
+            try:
+                from openai import OpenAI
+
+                return OpenAI(
+                    api_key=self._api_key,
+                    base_url=self.endpoint if self._base_url or self.BASE_URL else None,
+                    timeout=getattr(config, "PROVIDER_CALL_TIMEOUT_SECONDS", 20),
+                    max_retries=0,  # Router handles retries within single request budget.
+                )
+            except ImportError:
+                return None
+
+        if self._client_registry is not None:
+            self._client = self._client_registry.get_or_create_client(self._client_key(), _build)
+            self._client_attempted = True
+            return
+
+        if self._client_attempted:
+            return
+        self._client_attempted = True
+        self._client = _build()
+
+    def close(self) -> None:
+        if self._client_registry is not None:
+            return
+        close_fn = getattr(self._client, "close", None)
+        if callable(close_fn):
+            with contextlib.suppress(Exception):
+                close_fn()
+        self._client = None
+
+    def _classify_models(self, models: list[str]) -> tuple[str, list[str]]:
+        active = [m for m in models if m not in self._dead_models] or list(models)
+        if not active:
+            return "default-model", []
+
+        heavy_tags = ("70b", "72b", "90b", "120b", "405b", "large", "plus", "kimi", "32b", "31b")
+        light_tags = (
+            "8b",
+            "7b",
+            "11b",
+            "14b",
+            "17b",
+            "20b",
+            "27b",
+            "31b",
+            "32b",
+            "33b",
+            "instant",
+            "small",
+            "mini",
+        )
+        heavy = [m for m in active if any(s in m.lower() for s in heavy_tags)]
+        light = [m for m in active if any(s in m.lower() for s in light_tags)]
+
+        if self._reasoning_type in ("advanced", "logical"):
+            chosen = heavy[0] if heavy else active[0]
+            rest = heavy[1:] + light + active
+        elif self._reasoning_type == "fast":
+            chosen = light[0] if light else active[-1]
+            rest = light[1:] + heavy + active
+        else:
+            chosen = active[0]
+            rest = active[1:]
+
+        seen = {chosen}
+        deduped: list[str] = []
+        for m in rest:
+            if m not in seen:
+                seen.add(m)
+                deduped.append(m)
+        return chosen, deduped
+
+    def _fetch_remote_models(self, timeout: float | None = None) -> list[str]:
+        if not self._client:
+            return []
+        list_fn = self._client.models.list
+        if timeout is not None:
+            try:
+                sig = inspect.signature(list_fn)
+                if "timeout" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    model_list = list_fn(timeout=timeout)
+                else:
+                    model_list = list_fn()
+            except (ValueError, TypeError):
+                model_list = list_fn()
+        else:
+            model_list = list_fn()
+
+        valid_families = (
+            "llama",
+            "gpt",
+            "claude",
+            "mistral",
+            "qwen",
+            "mixtral",
+            "codellama",
+            "nemotron",
+            "gemma",
+            "phi",
+            "deepseek",
+            "kimi",
+            "moonshot",
+        )
+        invalid_families = (
+            "whisper",
+            "dall",
+            "embed",
+            "orpheus",
+            "guard",
+            "vision",
+            "audio",
+            "safeguard",
+            "tts",
+        )
+        if self.name == "openrouter":
+            return [m.id for m in model_list.data if ":free" in m.id.lower()]
+
+        models = []
+        for m in model_list.data:
+            mid = m.id.lower()
+            if any(bad in mid for bad in invalid_families):
+                continue
+            if any(good in mid for good in valid_families):
+                models.append(m.id)
+        if not models:
+            models = [
+                m.id
+                for m in model_list.data
+                if "embed" not in m.id.lower() and "guard" not in m.id.lower()
+            ]
+        return models
+
+    def _resolve_dynamic_model(
+        self,
+        force: bool = False,
+        timeout: float | None = None,
+    ) -> str:
+        if not self.is_configured:
+            if self._client_registry is not None:
+                self._client_registry.note_skipped_unconfigured()
+            self._model = self._model or "default-model"
+            return self._model
+
         self._ensure_client()
-        ttl = getattr(config, "MODEL_REFRESH_TTL_SECONDS", 3600)
-        if self._model and not force:
-            if self._resolved_at == 0.0 or (time.time() - self._resolved_at) < ttl:
-                return self._model
-            
-        # Hardcoded overrides for providers with massive catalogs or non-standard names
+        ttl = float(getattr(config, "MODEL_REFRESH_TTL_SECONDS", 3600))
+        if (
+            self._model
+            and not force
+            and (self._resolved_at == 0.0 or (time.time() - self._resolved_at) < ttl)
+        ):
+            return self._model
+
         if self.name == "cohere":
-            self._model = "command-r-plus-08-2024" if self._reasoning_type == "advanced" else "command-r-08-2024"
+            self._model = (
+                "command-r-plus-08-2024"
+                if self._reasoning_type == "advanced"
+                else "command-r-08-2024"
+            )
             self._resolved_at = time.time()
             return self._model
-            
-        # Dynamic lookup (runs for Groq, NVIDIA NIM, Cerebras, SambaNova, OpenRouter, etc.)
+
         try:
-            if not self._client: return "default-model"
-            model_list = self._client.models.list()
-            valid_families = ["llama", "gpt", "claude", "mistral", "qwen", "mixtral", "codellama", "nemotron", "gemma", "phi", "deepseek", "kimi", "moonshot"]
-            invalid_families = ["whisper", "dall", "embed", "orpheus", "guard", "vision", "audio", "safeguard", "tts"]
-            
-            if self.name == "openrouter":
-                models = [m.id for m in model_list.data if ":free" in m.id.lower()]
+            if not self._client:
+                return self._model or "default-model"
+
+            if self._client_registry is not None:
+                models, diff = self._client_registry.get_catalog(
+                    self._client_key(),
+                    ttl_s=ttl,
+                    fetcher=lambda: self._fetch_remote_models(timeout=timeout),
+                    force=force,
+                )
+                if diff["added"] or diff["removed"]:
+                    self._last_model_diff = diff
+                elif models and not self._known_models:
+                    self._last_model_diff = {"added": [], "removed": []}
+                self._known_models = set(models)
             else:
-                models = []
-                for m in model_list.data:
-                    mid = m.id.lower()
-                    if any(bad in mid for bad in invalid_families): continue
-                    if any(good in mid for good in valid_families):
-                        models.append(m.id)
-                
-                if not models:
-                    models = [m.id for m in model_list.data if "embed" not in m.id.lower() and "guard" not in m.id.lower()]
+                models = self._fetch_remote_models(timeout=timeout)
+                new_set = set(models)
+                if self._known_models:
+                    self._last_model_diff = {
+                        "added": sorted(new_set - self._known_models),
+                        "removed": sorted(self._known_models - new_set),
+                    }
+                self._known_models = new_set
 
-            new_set = set(models)
-            if self._known_models:
-                self._last_model_diff = {
-                    "added": sorted(new_set - self._known_models),
-                    "removed": sorted(self._known_models - new_set),
-                }
-            self._known_models = new_set
-            models = [m for m in models if m not in self._dead_models] or models
-
-
-            # Classify models by size indicators in their names
-            heavy_models = [m for m in models if any(size in m.lower() for size in ["70b", "72b", "90b", "120b", "405b", "large", "plus", "kimi", "32b", "31b"])]
-            light_models = [m for m in models if any(size in m.lower() for size in ["8b", "7b", "11b", "14b", "17b", "20b", "27b", "31b", "32b", "33b", "instant", "small", "mini"])]
-            
-            if self._reasoning_type in ("advanced", "logical"):
-                self._model = heavy_models[0] if heavy_models else models[0]
-                self._fallback_models = heavy_models[1:] + light_models + models
-            elif self._reasoning_type == "fast":
-                self._model = light_models[0] if light_models else models[-1]
-                self._fallback_models = light_models[1:] + heavy_models + models
-            else:
-                self._model = models[0]
-                self._fallback_models = models[1:]
-                
-            # Deduplicate fallbacks, preserving order
-            seen = {self._model}
-            deduped = []
-            for m in self._fallback_models:
-                if m not in seen:
-                    seen.add(m)
-                    deduped.append(m)
-            self._fallback_models = deduped
+            self._model, self._fallback_models = self._classify_models(models)
             self._resolved_at = time.time()
-                    
         except Exception:
             if not self._model:
                 self._model = "default-model"
                 self._fallback_models = []
-            
+
         return self._model
 
-    def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None, response_schema: dict[str, Any] | None = None, stream_callback: Any = None) -> Reply:
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        response_schema: dict[str, Any] | None = None,
+        stream_callback: Any = None,
+        *,
+        timeout: float | None = None,
+        cancel_event: threading.Event | None = None,
+        deadline_monotonic: float | None = None,
+        call_id: str | None = None,
+        max_tokens: int | None = None,
+    ) -> Reply:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Cancelled before provider call")
+
+        def _rem() -> float | None:
+            rem_vals: list[float] = []
+            if deadline_monotonic is not None:
+                rem_vals.append(deadline_monotonic - time.monotonic())
+            if timeout is not None:
+                rem_vals.append(float(timeout))
+            return min(rem_vals) if rem_vals else None
+
+        rem0 = _rem()
+        if rem0 is not None and rem0 <= 0:
+            raise TimeoutError(f"{self.name} deadline exceeded before call")
+
         self._ensure_client()
-        if self._client is None: raise RuntimeError(f"{self.name} client not configured (no API key or SDK missing)")
-        self._resolve_dynamic_model()
+        if self._client is None:
+            raise RuntimeError(f"{self.name} client not configured (no API key or SDK missing)")
+
+        disc_timeout = (
+            rem0
+            if rem0 is not None
+            else float(getattr(config, "PROVIDER_CALL_TIMEOUT_SECONDS", 20))
+        )
+        pinned = config.shared_model(self.name)
+        if pinned and (not max_tokens or max_tokens < 1):
+            raise RuntimeError("Shared calls require a reserved token limit")
+        selected = pinned or self._resolve_dynamic_model(timeout=disc_timeout)
+
+        rem1 = _rem()
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Cancelled during discovery")
+        if rem1 is not None and rem1 <= 0:
+            raise TimeoutError(f"{self.name} deadline exceeded during discovery")
 
         formatted_tools = None
         if tools:
-            formatted_tools = []
-            for t in tools:
-                formatted_tools.append({"type": "function", "function": {"name": t["name"], "description": t.get("description", ""), "parameters": t.get("input_schema", {"type": "object", "properties": {}})}})
+            formatted_tools = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t["name"],
+                        "description": t.get("description", ""),
+                        "parameters": t.get("input_schema", {"type": "object", "properties": {}}),
+                    },
+                }
+                for t in tools
+            ]
 
-        kwargs: dict[str, Any] = {"model": self._model, "messages": messages, "max_tokens": self._max_tokens, "temperature": 0.1}
-        
-        # Provider free-tier limits (Output Tokens)
-        limits = {"groq": 4096, "cerebras": 4000, "sambanova": 4000, "nvidia_nim": 4000, "cohere": 4000}
+        limits = {
+            "groq": 4096,
+            "cerebras": 4000,
+            "sambanova": 4000,
+            "nvidia_nim": 4000,
+            "cohere": 4000,
+        }
         cap = limits.get(self.name, 4096)
-        cur_max = kwargs.get("max_tokens")
-        if cur_max is None or cur_max > cap:
-            kwargs["max_tokens"] = cap
-            
-        if formatted_tools: kwargs["tools"] = formatted_tools
-        if response_schema: kwargs["response_format"] = {"type": "json_schema", "json_schema": {"name": "schema", "schema": response_schema, "strict": True}}
+        eff_max_tokens = (
+            cap if (self._max_tokens is None or self._max_tokens > cap) else self._max_tokens
+        )
 
-        import time
+        kwargs: dict[str, Any] = {
+            "model": selected,
+            "messages": messages,
+            "max_tokens": min(eff_max_tokens, max_tokens or eff_max_tokens),
+            "temperature": 0.1,
+        }
+        if formatted_tools:
+            kwargs["tools"] = formatted_tools
+        if response_schema:
+            kwargs["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "schema", "schema": response_schema, "strict": True},
+            }
+        if rem1 is not None:
+            kwargs["timeout"] = max(0.05, rem1)
+        if stream_callback is not None:
+            kwargs["stream"] = True
+            kwargs["stream_options"] = {"include_usage": True}
+
+        t_call = time.monotonic()
+
+        def _invoke(kw: dict[str, Any]) -> Any:
+            try:
+                return self._client.chat.completions.create(**kw)
+            except TypeError as te:
+                if "stream_options" in str(te) and "stream_options" in kw:
+                    alt = {k: v for k, v in kw.items() if k != "stream_options"}
+                    return self._client.chat.completions.create(**alt)
+                raise
+
+        resp: Any = None
         try:
-            resp = self._client.chat.completions.create(**kwargs)
-            if hasattr(resp, "choices") and resp.choices and not (resp.choices[0].message.content or resp.choices[0].message.tool_calls):
+            resp = _invoke(kwargs)
+            if (
+                hasattr(resp, "choices")
+                and resp.choices
+                and not (resp.choices[0].message.content or resp.choices[0].message.tool_calls)
+            ):
                 raise RuntimeError("400 empty model response")
-        except Exception as e:
-            err_str = str(e).lower()
-            if "max_tokens" in err_str:
-                kwargs["max_tokens"] = 500  # Clamp hard if it still complains
-                try:
-                    resp = self._client.chat.completions.create(**kwargs)
-                except Exception as e2:
-                    err_str = str(e2).lower()
-            
-            if "resp" not in locals() or (hasattr(resp, "choices") and resp.choices and not (resp.choices[0].message.content or resp.choices[0].message.tool_calls)):
-                if any(x in err_str for x in ["429", "rate limit", "capacity", "quota", "too many requests", "404", "not found", "402", "insufficient credits", "payment required", "403", "permission denied", "disabled", "400", "unavailable", "timeout", "timed out", "timedout"]):
-                    
-                    # Reactive backoff
-                    if "429" in err_str or "rate limit" in err_str:
-                        time.sleep(2)
-                        
-                    # Rate limited or model locked. Try fallback models if available!
-                    success = False
-                    acct_errs = ["freetiererror", "insufficient credits", "wrong_api_key", "invalid_api_key"]
-                    dead_errs = ["404", "not found", "decommissioned", "disabled", "400", "tokens per day"]
-                    if not any(ae in err_str for ae in acct_errs) and hasattr(self, "_fallback_models") and self._fallback_models:
-                        for fallback in list(self._fallback_models)[:2]:
-                            kwargs["model"] = fallback
-                            try:
-                                resp = self._client.chat.completions.create(**kwargs)
-                                if hasattr(resp, "choices") and resp.choices and not (resp.choices[0].message.content or resp.choices[0].message.tool_calls):
-                                    raise RuntimeError("400 empty model response")
-                                prev_model = self._model
-                                self._model = fallback
-                                self._fallback_models.remove(fallback)
-                                if prev_model and prev_model not in self._fallback_models and all(bad not in err_str for bad in dead_errs):
-                                    self._fallback_models.append(prev_model)
-                                success = True
-                                break
-                            except Exception as fb_e:
-                                fb_err = str(fb_e).lower()
-                                if any(dead in fb_err for dead in dead_errs):
-                                    self._dead_models.add(fallback)
-                                    self._fallback_models.remove(fallback)
-                                if any(ae in fb_err for ae in acct_errs):
-                                    break
-                                continue
-                    
-                    if not success:
-                        raise e
-                else:
-                    raise e
+        except Exception as exc:
+            err_str = str(exc).lower()
+            if not pinned and "stream_options" in err_str and "stream_options" in kwargs:
+                kwargs.pop("stream_options", None)
+                resp = _invoke(kwargs)
+            elif (
+                any(d in err_str for d in ("404", "not found", "decommissioned"))
+                and max_tokens is None
+                and self._fallback_models
+                and (cancel_event is None or not cancel_event.is_set())
+            ):
+                rem_fb = _rem()
+                if rem_fb is not None and rem_fb <= 0.1:
+                    raise
+                fallback = self._fallback_models[0]
+                if self._model:
+                    self._dead_models.add(self._model)
+                self._fallback_models.remove(fallback)
+                self._model = fallback
+                kwargs["model"] = fallback
+                if rem_fb is not None:
+                    kwargs["timeout"] = max(0.05, rem_fb)
+                resp = _invoke(kwargs)
+            else:
+                raise
 
         thought_parts: list[str] = []
         tool_name: str | None = None
-        tool_args: str = ""
-        finish_reason: str = "stop"
+        tool_args = ""
+        finish_reason = "stop"
         usage_obj: Any = getattr(resp, "usage", None)
+        ttft_s: float | None = None
 
-        # Discriminator: a full response object has .choices; a stream is iterated.
         stream_mode = not hasattr(resp, "choices")
-
         if stream_mode:
-            # Streaming response: aggregate delta chunks.
             for chunk in resp:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RuntimeError("Cancelled during streaming")
+                rem_s = _rem()
+                if rem_s is not None and rem_s <= 0:
+                    raise TimeoutError(f"{self.name} deadline exceeded during streaming")
+
                 if usage_obj is None:
                     usage_obj = getattr(chunk, "usage", None)
                 choices = getattr(chunk, "choices", None) or []
@@ -214,7 +466,10 @@ class OpenAIProvider(Provider):
                     delta = getattr(choice, "message", None)
                 content = getattr(delta, "content", None) if delta is not None else None
                 if content:
+                    if ttft_s is None:
+                        ttft_s = round(time.monotonic() - t_call, 4)
                     thought_parts.append(content)
+                    _emit_stream_delta(stream_callback, "thought", content, call_id)
                 tcs = getattr(delta, "tool_calls", None) if delta is not None else None
                 if tcs:
                     for tc in tcs:
@@ -223,30 +478,72 @@ class OpenAIProvider(Provider):
                             continue
                         if getattr(fn, "name", None):
                             tool_name = fn.name
-                        if getattr(fn, "arguments", None):
-                            tool_args += fn.arguments
+                        arg_piece = getattr(fn, "arguments", None)
+                        if arg_piece:
+                            if ttft_s is None:
+                                ttft_s = round(time.monotonic() - t_call, 4)
+                            tool_args += arg_piece
+                            _emit_stream_delta(stream_callback, "action", arg_piece, call_id)
                 fr = getattr(choice, "finish_reason", None)
                 if fr:
                     finish_reason = fr
         else:
-            # Non-streaming response object.
             choice = resp.choices[0]
             msg = choice.message
             if msg.content:
+                ttft_s = round(time.monotonic() - t_call, 4)
                 thought_parts.append(msg.content)
+                _emit_stream_delta(stream_callback, "thought", msg.content, call_id)
             if msg.tool_calls:
                 fn = msg.tool_calls[0].function
                 tool_name = fn.name
                 tool_args = fn.arguments or ""
+                if ttft_s is None:
+                    ttft_s = round(time.monotonic() - t_call, 4)
+                if tool_args:
+                    _emit_stream_delta(stream_callback, "action", tool_args, call_id)
             if choice.finish_reason:
                 finish_reason = choice.finish_reason
 
-        usage_dict = {
-            "model": self._model,
-            "input_tokens": getattr(usage_obj, "prompt_tokens", 0) or 0,
-            "output_tokens": getattr(usage_obj, "completion_tokens", 0) or 0,
-            "total_tokens": getattr(usage_obj, "total_tokens", 0) or 0,
-        }
+        cached_tokens = 0
+        details = getattr(usage_obj, "prompt_tokens_details", None)
+        if details is not None:
+            cached_tokens = int(getattr(details, "cached_tokens", 0) or 0)
+
+        if usage_obj is not None and (
+            getattr(usage_obj, "prompt_tokens", None) is not None
+            or getattr(usage_obj, "completion_tokens", None) is not None
+        ):
+            in_tok = int(getattr(usage_obj, "prompt_tokens", 0) or 0)
+            out_tok = int(getattr(usage_obj, "completion_tokens", 0) or 0)
+            tot_tok = int(getattr(usage_obj, "total_tokens", None) or (in_tok + out_tok))
+            usage_dict: dict[str, Any] = {
+                "model": kwargs["model"],
+                "provider": self.name,
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "total_tokens": tot_tok,
+                "cached_tokens": cached_tokens,
+                "usage_provenance": "measured",
+                "streaming": stream_mode,
+            }
+        else:
+            joined = "".join(thought_parts)
+            est_out = max(1, len(joined.split())) if (joined or tool_args) else None
+            usage_dict = {
+                "model": kwargs["model"],
+                "provider": self.name,
+                "cached_tokens": cached_tokens,
+                "usage_provenance": "estimated" if est_out is not None else "unknown",
+                "streaming": stream_mode,
+            }
+            if est_out is not None:
+                usage_dict["output_tokens"] = est_out
+
+        if ttft_s is not None:
+            usage_dict["ttft_s"] = ttft_s
+        if call_id is not None:
+            usage_dict["call_id"] = call_id
 
         action = None
         if tool_name:

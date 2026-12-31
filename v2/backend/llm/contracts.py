@@ -8,7 +8,7 @@ class Reply:
     thought: str
     action: dict[str, Any] | None
     finish_reason: str
-    usage: dict[str, int] = field(default_factory=dict)
+    usage: dict[str, Any] = field(default_factory=dict)
 
 
 class Provider(ABC):
