@@ -1,4 +1,5 @@
-﻿"""Unit tests for RunPythonTool."""
+"""Unit tests for RunPythonTool."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -41,7 +42,10 @@ def test_run_python_with_stderr() -> None:
     assert result["result"]["stderr"] == "warn\n"
 
 
-def test_run_python_timeout_capped_by_config() -> None:
+def test_run_python_timeout_capped_by_config(monkeypatch) -> None:
+    from backend import config
+
+    monkeypatch.setattr(config, "TOOL_TIMEOUT_SECONDS", 1)
     d = Path(mkdtemp())
     script = d / "infinite.py"
     script.write_text("import time; time.sleep(999)", encoding="utf-8")
@@ -49,4 +53,3 @@ def test_run_python_timeout_capped_by_config() -> None:
     result = tool.invoke({"path": "infinite.py", "timeout": 9999})
     assert result["ok"] is True
     assert result["result"]["exit_code"] == 124
-

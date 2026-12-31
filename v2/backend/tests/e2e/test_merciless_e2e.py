@@ -1,10 +1,10 @@
 """Merciless, Full-Spectrum End-to-End Test Suite for Sentinel AI 2.0.
 
 Tests every subsystem under nominal, stress, edge, and failure conditions:
-1. Polyglot Sandbox Execution & Boundary Traps (C, C++, Rust, Go, Python, Node.js, SIGSEGV, SIGABRT, Timeout)
-2. Parallel Dual-Verification Engine (Critic + Executor concurrency, precedence of reality over opinion, refinement)
-3. Orchestrator Resilient Tree-of-Thought (valid JSON, truncated JSON recovery, zero-crash goal fallback)
-4. Multi-Agent Autonomous Self-Correction Loop (fault injection -> diagnostic classification -> patch -> clean pass)
+1. Polyglot Sandbox Execution & Boundary Traps (C, C++, Rust, Go, Python, Node, signals)
+2. Parallel Dual-Verification Engine (Critic + Executor concurrency, refinement)
+3. Orchestrator Resilient Tree-of-Thought (valid JSON, truncated JSON recovery, fallback)
+4. Multi-Agent Autonomous Self-Correction Loop (fault injection -> classification -> patch)
 5. Escalation Management & Max Retries (prevents premature human escalation)
 6. Dynamic Model Discovery & Error Resilience (intra-provider candidate rotation on 429 / TPD)
 7. Telemetry & Cost Optimization (fast_eval vs coding tier routing)
@@ -12,37 +12,26 @@ Tests every subsystem under nominal, stress, edge, and failure conditions:
 """
 from __future__ import annotations
 
-import concurrent.futures
 import json
-import os
 import shutil
 import sys
-import tempfile
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import pytest
-
-# Ensure Sentinel AI is in sys.path
-_ROOT = Path(__file__).resolve().parent.parent.parent.parent
-if str(_ROOT) not in sys.path:
-    sys.path.insert(0, str(_ROOT))
 
 from backend.llm.contracts import Provider, Reply
 from backend.llm.router import LLMRouter
 from backend.memory.vector_store import VectorStore
 from backend.orchestrator.base import AgentContext, EventBus
-from backend.orchestrator.coder import Coder
 from backend.orchestrator.cost import CostTracker
 from backend.orchestrator.critic import Critic
 from backend.orchestrator.escalation import EscalationManager
 from backend.orchestrator.executor import Executor
 from backend.orchestrator.orchestrator import Orchestrator
 from backend.orchestrator.pipeline import MultiAgentPipeline
-from backend.orchestrator.retry import RetryRouter
 from backend.tools.polyglot_sandbox import PolyglotSandboxTool
-
 
 # =============================================================================
 # Mock Provider Harness for Deterministic High-Speed Testing
@@ -85,12 +74,9 @@ class DynamicScriptedProvider(Provider):
 
         # Default role-based responses
         sys_prompt = ""
-        user_content = ""
         for m in messages:
             if m.get("role") == "system":
                 sys_prompt = m.get("content", "")
-            elif m.get("role") == "user":
-                user_content = str(m.get("content", ""))
 
         # 1. Orchestrator ToT Planning
         if "You are ORCHESTRATOR" in sys_prompt:
@@ -99,7 +85,10 @@ class DynamicScriptedProvider(Provider):
                     {
                         "id": "P1",
                         "description": "Optimal standard algorithm with in-place bounds checking",
-                        "steps": ["Implement solution in workspace", "Execute and verify all assertions"],
+                        "steps": [
+                            "Implement solution in workspace",
+                            "Execute and verify all assertions",
+                        ],
                         "confidence": 0.95,
                         "rationale": "High efficiency and clean test harness",
                         "risks": []
@@ -128,8 +117,18 @@ class DynamicScriptedProvider(Provider):
         if "Given the chosen approach below" in sys_prompt:
             body = {
                 "subtasks": [
-                    {"id": "S1", "desc": "Write implementation script", "agent": "coder", "model_tier": "coding"},
-                    {"id": "S2", "desc": "Execute verification test suite", "agent": "executor", "model_tier": "fast_eval"}
+                    {
+                        "id": "S1",
+                        "desc": "Write implementation script",
+                        "agent": "coder",
+                        "model_tier": "coding",
+                    },
+                    {
+                        "id": "S2",
+                        "desc": "Execute verification test suite",
+                        "agent": "executor",
+                        "model_tier": "fast_eval",
+                    },
                 ]
             }
             return Reply(thought=json.dumps(body), action=None, finish_reason="stop")
@@ -138,7 +137,7 @@ class DynamicScriptedProvider(Provider):
         if "You are CRITIC" in sys_prompt:
             body = {
                 "correctness": 10,
-                "safety": 10,
+                "safety": 10, "edge_cases": 10, "acceptance": 10, "verdict": "ACCEPT",
                 "readability": 10,
                 "efficiency": 10,
                 "total": 100,
@@ -251,8 +250,11 @@ class TestPolyglotSandboxMerciless:
         )
         res = tool.run(segfault_c, "c", timeout=10)
         assert res["exit_code"] != 0
-        # Windows returns 0xC0000005 (or 3221225477 / -1073741819), Linux returns 139 (SIGSEGV)
-        assert "SIGSEGV" in str(res.get("error_type", "")) or res["exit_code"] in (139, 3221225477, -1073741819)
+        # Windows uses 0xC0000005, Linux uses 139 (SIGSEGV)
+        assert (
+            "SIGSEGV" in str(res.get("error_type", ""))
+            or res["exit_code"] in (139, 3221225477, -1073741819)
+        )
 
     def test_c_abort_signal_decoding(self, tmp_path: Path):
         if not shutil.which("gcc"):
@@ -364,7 +366,13 @@ class TestOrchestratorResilience:
     def test_total_garbage_response_zero_crash_fallback(self, tmp_path: Path):
         """Simulates LLM returning totally non-JSON garbage prose."""
         provider = DynamicScriptedProvider()
-        provider.add_handler(lambda msgs: Reply(thought="I am an AI and cannot complete this in JSON format sorry!", action=None, finish_reason="stop"))
+        provider.add_handler(
+            lambda msgs: Reply(
+                thought="I am an AI and cannot complete this in JSON format sorry!",
+                action=None,
+                finish_reason="stop",
+            )
+        )
 
         router = LLMRouter(providers=[provider])
         bus = EventBus()
@@ -382,14 +390,9 @@ class TestOrchestratorResilience:
         )
         orch = Orchestrator()
         res = orch.run(ctx)
-        # Must NOT fail with no_paths_produced; must synthesize fallback plan
-        assert res["ok"] is True
-        plan = res["plan"]
-        assert len(plan["all_paths"]) >= 1
-        assert len(plan["subtasks"]) >= 2
-        # Verify no error event emitted
-        err_events = [e for e in events if e.type == "error"]
-        assert len(err_events) == 0
+        # Invalid output must fail after bounded repair, without inventing a plan.
+        assert res["ok"] is False
+        assert res["reason"] == "invalid_paths"
 
 
 # =============================================================================
@@ -426,14 +429,42 @@ class TestParallelDualVerification:
                 if call_idx == 1:
                     # Buggy code on attempt 1
                     buggy_code = "print('STARTING')\nx = 10 / 0\nprint('ALL TESTS PASSED')"
-                    return Reply(thought=json.dumps({"filename": "main.py", "code": buggy_code, "rationale": "Buggy"}), action=None, finish_reason="stop")
+                    return Reply(
+                        thought=json.dumps(
+                            {"filename": "main.py", "code": buggy_code, "rationale": "Buggy"}
+                        ),
+                        action=None,
+                        finish_reason="stop",
+                    )
                 else:
                     # Fixed code on attempt 2
                     fixed_code = "print('STARTING')\nx = 10 / 2\nprint('ALL TESTS PASSED')"
-                    return Reply(thought=json.dumps({"filename": "main.py", "code": fixed_code, "rationale": "Fixed"}), action=None, finish_reason="stop")
+                    return Reply(
+                        thought=json.dumps(
+                            {"filename": "main.py", "code": fixed_code, "rationale": "Fixed"}
+                        ),
+                        action=None,
+                        finish_reason="stop",
+                    )
             # Critic always returns high score
             if "You are CRITIC" in sys_m:
-                return Reply(thought=json.dumps({"total": 95, "passes": True, "summary": "Looks great to me", "issues": []}), action=None, finish_reason="stop")
+                return Reply(
+                    thought=json.dumps(
+                        {
+                            "correctness": 9,
+                            "edge_cases": 9,
+                            "acceptance": 9,
+                            "readability": 9,
+                            "verdict": "ACCEPT",
+                            "total": 95,
+                            "passes": True,
+                            "summary": "Looks great to me",
+                            "issues": [],
+                        }
+                    ),
+                    action=None,
+                    finish_reason="stop",
+                )
             return None
 
         provider.add_handler(buggy_first_coder)
@@ -450,7 +481,9 @@ class TestParallelDualVerification:
         # Proves self-correction triggered because call_idx reached 2
         assert call_idx >= 2
 
-    def test_critic_refinement_triggers_when_execution_passes_but_coverage_low(self, tmp_path: Path):
+    def test_critic_refinement_triggers_when_execution_passes_but_coverage_low(
+        self, tmp_path: Path
+    ):
         """Code executes cleanly with 0, but Critic awards 60/100 with issues.
         Pipeline triggers refinement retry."""
         provider = DynamicScriptedProvider()
@@ -471,21 +504,43 @@ class TestParallelDualVerification:
                 critic_calls += 1
                 if critic_calls == 1:
                     # Request refinement on attempt 1
-                    return Reply(thought=json.dumps({
-                        "total": 60,
-                        "passes": False,
-                        "summary": "Missing negative numbers test",
-                        "issues": ["No test for negative numbers"],
-                        "fix_suggestions": ["Add assert calc(-5)"]
-                    }), action=None, finish_reason="stop")
+                    return Reply(
+                        thought=json.dumps(
+                            {
+                                "correctness": 6,
+                                "edge_cases": 6,
+                                "acceptance": 6,
+                                "readability": 6,
+                                "verdict": "REJECT",
+                                "total": 60,
+                                "passes": False,
+                                "summary": "Missing negative numbers test",
+                                "issues": ["No test for negative numbers"],
+                                "fix_suggestions": ["Add assert calc(-5)"],
+                            }
+                        ),
+                        action=None,
+                        finish_reason="stop",
+                    )
                 else:
                     # Pass on attempt 2
-                    return Reply(thought=json.dumps({
-                        "total": 95,
-                        "passes": True,
-                        "summary": "Thorough tests added",
-                        "issues": []
-                    }), action=None, finish_reason="stop")
+                    return Reply(
+                        thought=json.dumps(
+                            {
+                                "correctness": 9,
+                                "edge_cases": 9,
+                                "acceptance": 9,
+                                "readability": 9,
+                                "verdict": "ACCEPT",
+                                "total": 95,
+                                "passes": True,
+                                "summary": "Thorough tests added",
+                                "issues": [],
+                            }
+                        ),
+                        action=None,
+                        finish_reason="stop",
+                    )
             return None
 
         provider.add_handler(critic_refinement_handler)
@@ -518,12 +573,38 @@ class TestMultiAgentSelfCorrection:
                 attempts += 1
                 if attempts == 1:
                     # Syntax error: missing colon
-                    broken = "def compute(x)\n    return x * 2\nassert compute(5) == 10\nprint('ALL TESTS PASSED')"
-                    return Reply(thought=json.dumps({"filename": "script.py", "code": broken, "rationale": "Missing colon"}), action=None, finish_reason="stop")
+                    broken = (
+                        "def compute(x)\n"
+                        "    return x * 2\n"
+                        "assert compute(5) == 10\n"
+                        "print('ALL TESTS PASSED')"
+                    )
+                    return Reply(
+                        thought=json.dumps(
+                            {
+                                "filename": "script.py",
+                                "code": broken,
+                                "rationale": "Missing colon",
+                            }
+                        ),
+                        action=None,
+                        finish_reason="stop",
+                    )
                 else:
                     # Corrected
-                    fixed = "def compute(x):\n    return x * 2\nassert compute(5) == 10\nprint('ALL TESTS PASSED')"
-                    return Reply(thought=json.dumps({"filename": "script.py", "code": fixed, "rationale": "Fixed colon"}), action=None, finish_reason="stop")
+                    fixed = (
+                        "def compute(x):\n"
+                        "    return x * 2\n"
+                        "assert compute(5) == 10\n"
+                        "print('ALL TESTS PASSED')"
+                    )
+                    return Reply(
+                        thought=json.dumps(
+                            {"filename": "script.py", "code": fixed, "rationale": "Fixed colon"}
+                        ),
+                        action=None,
+                        finish_reason="stop",
+                    )
             return None
 
         provider.add_handler(syntax_fix_handler)
@@ -550,11 +631,31 @@ class TestMultiAgentSelfCorrection:
                 attempts += 1
                 if attempts == 1:
                     # Off by one: returns 9 instead of 10
-                    broken = "def add(a, b): return a + b - 1\nassert add(5, 5) == 10\nprint('ALL TESTS PASSED')"
-                    return Reply(thought=json.dumps({"filename": "add.py", "code": broken, "rationale": "Off by one"}), action=None, finish_reason="stop")
+                    broken = (
+                        "def add(a, b): return a + b - 1\n"
+                        "assert add(5, 5) == 10\n"
+                        "print('ALL TESTS PASSED')"
+                    )
+                    return Reply(
+                        thought=json.dumps(
+                            {"filename": "add.py", "code": broken, "rationale": "Off by one"}
+                        ),
+                        action=None,
+                        finish_reason="stop",
+                    )
                 else:
-                    fixed = "def add(a, b): return a + b\nassert add(5, 5) == 10\nprint('ALL TESTS PASSED')"
-                    return Reply(thought=json.dumps({"filename": "add.py", "code": fixed, "rationale": "Corrected"}), action=None, finish_reason="stop")
+                    fixed = (
+                        "def add(a, b): return a + b\n"
+                        "assert add(5, 5) == 10\n"
+                        "print('ALL TESTS PASSED')"
+                    )
+                    return Reply(
+                        thought=json.dumps(
+                            {"filename": "add.py", "code": fixed, "rationale": "Corrected"}
+                        ),
+                        action=None,
+                        finish_reason="stop",
+                    )
             return None
 
         provider.add_handler(logic_fix_handler)
@@ -573,9 +674,9 @@ class TestMultiAgentSelfCorrection:
 
 class TestEscalationManagement:
 
-    def test_escalation_triggers_only_after_max_retries_exhausted(self, tmp_path: Path):
+    def test_escalation_reserves_last_attempt_for_human_hint(self, tmp_path: Path):
         """Verify that escalation manager does not prematurely trigger human escalation
-        on attempt 1 or 2 when max_retries is 3."""
+        on attempt 1, reserving attempt 3 for the answer."""
         escalation = EscalationManager()
         subtask_id = "test_subtask"
 
@@ -583,16 +684,8 @@ class TestEscalationManagement:
         escalation.record_attempt(subtask_id, confidence=0.2)
         assert escalation.should_escalate(subtask_id) is False
 
-        # Attempt 2: fail again
+        # Attempt 2 triggers review with one bounded attempt remaining.
         escalation.record_attempt(subtask_id, confidence=0.3)
-        assert escalation.should_escalate(subtask_id) is False
-
-        # Attempt 3: fail again
-        escalation.record_attempt(subtask_id, confidence=0.2)
-        assert escalation.should_escalate(subtask_id) is False
-
-        # Attempt 4 (hits ESCALATION_MAX_ATTEMPTS = 4):
-        escalation.record_attempt(subtask_id, confidence=0.1)
         assert escalation.should_escalate(subtask_id) is True
 
 
@@ -645,6 +738,7 @@ class TestServerAndWebSocketTelemetry:
 
     def test_server_health_rest_endpoint(self):
         from starlette.testclient import TestClient
+
         from backend.server.server import app
 
         client = TestClient(app)
@@ -658,8 +752,8 @@ class TestServerAndWebSocketTelemetry:
         """Tests the full WebSocket protocol: connects, sends run request,
         and streams events with strictly monotonically increasing sequence IDs."""
         from starlette.testclient import TestClient
+
         from backend.server.server import app
-        import backend.server.server as srv
 
         # Seed server pipeline with mock provider for zero-latency test
         provider = DynamicScriptedProvider()
@@ -687,7 +781,11 @@ class TestServerAndWebSocketTelemetry:
                     print(f"Exception receiving websocket message: {exc}")
                     break
 
-            print("RECEIVED EVENTS COUNT:", len(received_events), [e.get("type") for e in received_events])
+            print(
+                "RECEIVED EVENTS COUNT:",
+                len(received_events),
+                [e.get("type") for e in received_events],
+            )
             if not completed and received_events:
                 print("LAST EVENT:", received_events[-1])
             assert completed is True

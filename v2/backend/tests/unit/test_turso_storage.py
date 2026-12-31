@@ -87,7 +87,6 @@ def test_vector_store_turso_sync_and_offline_fallback(tmp_path: Path, monkeypatc
         mock_exec.side_effect = [
             [],  # CREATE TABLE
             [],  # initial SELECT load
-            [],  # INSERT OR IGNORE
             [    # vector_distance_cos SELECT
                 {
                     "id": "abc",
@@ -105,6 +104,7 @@ def test_vector_store_turso_sync_and_offline_fallback(tmp_path: Path, monkeypatc
         ]
         vs = VectorStore(persist_dir=tmp_path)
         vs.add("solved", "binary search", "O(log n)")
+        assert vs.outbox_pending_count() == 1
         hits = vs.query_closest("binary search", k=1)
         assert len(hits) == 1
         assert hits[0][0].goal == "binary search"

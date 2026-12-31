@@ -18,20 +18,15 @@ import json
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 from backend.llm.contracts import Provider, Reply
 from backend.llm.router import LLMRouter
 from backend.memory.vector_store import VectorStore
 from backend.orchestrator.base import EventBus
 from backend.orchestrator.cost import CostTracker
 from backend.orchestrator.escalation import EscalationManager
+from backend.orchestrator.executor import Executor
 from backend.orchestrator.pipeline import MultiAgentPipeline
 from backend.orchestrator.retry import RetryRouter
-from backend.orchestrator.orchestrator import Orchestrator
-from backend.orchestrator.coder import Coder
-from backend.orchestrator.critic import Critic
-from backend.orchestrator.executor import Executor
 
 
 class _ScriptedProvider(Provider):
@@ -61,7 +56,10 @@ class _ScriptedProvider(Provider):
             thought=raw["thought"],
             action=raw.get("action"),
             finish_reason=raw.get("finish_reason", "stop"),
-            usage=raw.get("usage", {"input_tokens": 10, "output_tokens": 20, "model": "mock", "provider": "mock"}),
+            usage=raw.get(
+                "usage",
+                {"input_tokens": 10, "output_tokens": 20, "model": "mock", "provider": "mock"},
+            ),
         )
 
 
@@ -98,7 +96,7 @@ def test_vector_store_persistence(tmp_path: Path) -> None:
 # -----------------------------------------------------------------------------
 
 def test_retry_router_classifies_logic_failure():
-    from backend.orchestrator.retry import classify, FailureCategory, Strategy
+    from backend.orchestrator.retry import FailureCategory, Strategy, classify
     fail = classify({
         "stderr": "Traceback...\nValueError: invalid int literal",
         "stdout": "", "exit_code": 1,
@@ -112,7 +110,7 @@ def test_retry_router_classifies_logic_failure():
 
 
 def test_retry_router_classifies_syntax_failure():
-    from backend.orchestrator.retry import classify, FailureCategory, Strategy
+    from backend.orchestrator.retry import FailureCategory, Strategy, classify
     fail = classify({
         "stderr": "Traceback...\nSyntaxError: unexpected indent",
         "stdout": "", "exit_code": 1,
@@ -125,7 +123,7 @@ def test_retry_router_classifies_syntax_failure():
 
 
 def test_retry_router_classifies_external_failure():
-    from backend.orchestrator.retry import classify, FailureCategory, Strategy
+    from backend.orchestrator.retry import FailureCategory, Strategy, classify
     fail = classify({
         "stderr": "ConnectionRefusedError",
         "stdout": "", "exit_code": 124,
@@ -225,8 +223,14 @@ def test_pipeline_happy_path(tmp_path: Path):
     bus.subscribe(lambda ev: events.append(ev.type))
     memory = VectorStore(persist_dir=tmp_path / "mem")
     pipeline = MultiAgentPipeline(
-        router=router, memory=memory, bus=bus,
-        config={"max_retries_per_subtask": 2, "max_total_cost_usd": 5.0, "max_total_tokens": 200_000},
+        router=router,
+        memory=memory,
+        bus=bus,
+        config={
+            "max_retries_per_subtask": 2,
+            "max_total_cost_usd": 5.0,
+            "max_total_tokens": 200_000,
+        },
     )
     result = pipeline.run(
         goal="Print hello",

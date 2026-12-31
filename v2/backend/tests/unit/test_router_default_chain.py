@@ -1,6 +1,8 @@
 ﻿"""Tests for LLM router default chain building."""
 from __future__ import annotations
 
+import contextlib
+
 from backend.llm.router import LLMRouter
 
 
@@ -12,7 +14,7 @@ def test_default_router_has_strategic_tier() -> None:
 
 def test_providers_from_config_are_callable() -> None:
     router = LLMRouter()
-    for tier, specs in router._tier_providers.items():
+    for specs in router._tier_providers.values():
         for spec in specs:
             p = spec["provider"]
             assert hasattr(p, "name")
@@ -46,8 +48,6 @@ def test_default_router_chat_works() -> None:
     not crash with an AttributeError."""
     router = LLMRouter()
     router._tier_providers["strategic"] = []
-    try:
+    with contextlib.suppress(RuntimeError):
         router.chat([{"role": "user", "content": "hi"}])
-    except RuntimeError:
-        pass  # expected
 

@@ -1,4 +1,4 @@
-﻿import os
+import os
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -6,6 +6,43 @@ from typing import Any
 import pytest
 
 from backend.llm.contracts import Provider, Reply
+
+# Establish isolation before importing application configuration.
+_ISOLATION = tempfile.TemporaryDirectory(prefix="sentinel_tests_")
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+os.environ["HOME"] = _ISOLATION.name
+os.environ["USERPROFILE"] = _ISOLATION.name
+for _key in list(os.environ):
+    if _key.endswith(("_API_KEY", "_AUTH_TOKEN")) or _key == "TURSO_DATABASE_URL":
+        os.environ.pop(_key, None)
+
+
+@pytest.fixture(autouse=True)
+def deny_external_network(monkeypatch):
+    import socket
+
+    original_connect = socket.socket.connect
+    original_connect_ex = socket.socket.connect_ex
+
+    def guarded(original):
+        def connect(sock, address):
+            if isinstance(address, tuple) and address[0] in ("127.0.0.1", "::1"):
+                return original(sock, address)
+            raise RuntimeError("External network disabled in offline tests")
+
+        return connect
+
+    monkeypatch.setattr(socket.socket, "connect", guarded(original_connect))
+    monkeypatch.setattr(socket.socket, "connect_ex", guarded(original_connect_ex))
+    original_resolve = socket.getaddrinfo
+
+    def resolve(host, *args, **kwargs):
+        if host not in ("localhost", "127.0.0.1", "::1", None):
+            raise RuntimeError("External DNS disabled in offline tests")
+        return original_resolve(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+
 
 os.environ["ANSI_COLORS_DISABLE"] = "1"
 
@@ -54,3 +91,8 @@ def tmp_workspace() -> Path:
 def mock_provider() -> MockProvider:
     return MockProvider([])
 
+
+def pytest_sessionfinish(session, exitstatus) -> None:
+    from backend.memory.vector_store import _close_all_open_stores
+
+    _close_all_open_stores()
