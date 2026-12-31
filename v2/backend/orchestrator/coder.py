@@ -7,17 +7,17 @@ includes them in the system prompt so we benefit from prior experience.
 The coder emits graph_node events ("Coder Writing ...") and
 agent_stream events for live token streaming in the UI.
 """
+
 from __future__ import annotations
 
 import json
 import re
 import time
-from typing import Any, Optional
+from typing import Any
 
 from backend.orchestrator.base import Agent, AgentContext, fail, ok
 
-
-CODER_SYSTEM_PROMPT = """You are CODER, a specialist agent that writes clean, runnable, idiomatic code across Python, C, C++, Rust, Go, or JavaScript.
+CODER_SYSTEM_PROMPT = """You are CODER, a specialist agent across Python, C, C++, Rust, Go, and JS.
 
 You will receive:
 - A user goal and acceptance criteria.
@@ -43,10 +43,14 @@ Rules:
 - Use only standard-library modules unless the goal requires otherwise.
 - Include docstrings for public functions + 2-4 inline comments.
 - If the subtask cannot be implemented safely, return empty `code` and a non-empty `rationale`.
-- Set `filename` and `language` matching the target language (e.g. `main.c` / `c`, `main.cpp` / `cpp`, `main.rs` / `rust`, `main.go` / `go`, `main.js` / `javascript`, or `.py` / `python`). Default to python if unspecified.
-- For compiled languages (C, C++, Rust, Go): include complete headers/imports, check NULL on allocations, free heap memory, and provide a self-contained `main()` test harness with assertions exiting 0 on success.
-- Do NOT use banned safety patterns (`subprocess`, `os.system`, `os.remove`, `os.rmdir`, `shutil.rmtree`, `__import__`, `ctypes`, `socket`, `multiprocessing`, `signal`). To execute another `.py` file, import it or use `runpy.run_path`.
-- If `recent_failures` is provided (self-correction retry), fix the root cause so the script runs cleanly and exits with code 0 (e.g. if an input file like `data.csv`, `essay.txt`, or `users.json` is missing, generate a valid sample file automatically if `not os.path.exists(...)`; if a prior attempt had an intentional error that the goal asked to observe first and then fix, output the FIXED working code now).
+- Set `filename` and `language` matching target (`main.c`, `main.cpp`, `main.rs`, `main.go`,
+  `main.js`, or `.py`). Default to python if unspecified.
+- For compiled languages (C, C++, Rust, Go): include complete headers/imports, check NULL
+  on allocations, free heap memory, and provide a self-contained `main()` test harness.
+- Do NOT use banned safety patterns (`subprocess`, `os.system`, `os.remove`, `os.rmdir`,
+  `shutil.rmtree`, `__import__`, `ctypes`, `socket`, `multiprocessing`, `signal`).
+- If `recent_failures` is provided, fix the root cause cleanly and exit 0 (create missing
+  sample inputs if `not os.path.exists(...)`; output fixed code on intentional-error steps).
 """
 
 
@@ -70,24 +74,69 @@ class Coder(Agent):
             parent=kw.get("parent_node"),
         )
 
-        # ---- RAG recall ----
+        # ---- RAG recall (single query embedding + owner/project/eval partitioning) ----
         rag_query = f"{ctx.goal} {subtask_desc}"
-        recall = ctx.memory.format_preamble_for_coder(rag_query)
+        recall = ctx.memory.format_preamble_for_coder(
+            rag_query,
+            owner_id=ctx.scratch.get("owner_id"),
+            project_id=ctx.scratch.get("project_id"),
+            eval_arm=ctx.scratch.get("eval_arm"),
+        )
         if recall:
-            ctx.bus.emit("memory_recall", query=rag_query, n=len(ctx.memory.all_entries()))
-            ctx.bus.emit("terminal_line", text=f"[CODER] RAG retrieved:\n{recall}", line_type="success")
+            ctx.bus.emit(
+                "memory_recall",
+                query=rag_query,
+                n=max(1, recall.count("  - (sim=")),
+            )
+            ctx.bus.emit(
+                "terminal_line", text=f"[CODER] RAG retrieved:\n{recall}", line_type="success"
+            )
 
-        # ---- prompt ----
+        # ---- prompt (compressed history while preserving constraints verbatim, T47) ----
+        from backend import config
+        from backend.ai_agent.working_memory import compress_prompt_context
+
+        compress_enabled = bool(
+            ctx.scratch.get("context_compression_enabled", config.CONTEXT_COMPRESSION_ENABLED)
+        )
         user_payload: dict[str, Any] = {
             "goal": ctx.goal,
             "acceptance": ctx.acceptance,
             "subtask": subtask_desc,
             "filename_hint": file_hint,
         }
-        if recall:
-            user_payload["past_learnings"] = recall
-        if prior_failures:
-            user_payload["recent_failures"] = prior_failures[-2:]
+        changed_files = [
+            str(rev.get("filename"))
+            for rev in (ctx.scratch.get("source_revisions") or [])
+            if isinstance(rev, dict) and rev.get("filename")
+        ]
+        if changed_files:
+            user_payload["changed_files"] = list(dict.fromkeys(changed_files))
+
+        if compress_enabled:
+            comp = compress_prompt_context(
+                goal=ctx.goal,
+                acceptance=ctx.acceptance,
+                recall=recall,
+                prior_failures=prior_failures,
+                max_history_chars=int(
+                    ctx.scratch.get("max_history_chars", config.CONTEXT_MAX_HISTORY_CHARS)
+                ),
+            )
+            if comp["recall"]:
+                user_payload["past_learnings"] = comp["recall"]
+            if comp["older_summary"]:
+                user_payload["prior_attempt_summary"] = comp["older_summary"]
+            if comp["recent_failures"]:
+                user_payload["recent_failures"] = comp["recent_failures"]
+        else:
+            if recall:
+                user_payload["past_learnings"] = recall
+            if prior_failures:
+                user_payload["recent_failures"] = prior_failures[-2:]
+
+        if kw.get("adaptation_candidates"):
+            user_payload["adaptation_candidates"] = kw["adaptation_candidates"]
 
         reply = self._llm_chat(
             ctx,
@@ -103,20 +152,38 @@ class Coder(Agent):
             self.update_graph_node(ctx, node_id, status="error")
             ctx.bus.emit(
                 "terminal_line",
-                text=f"[CODER] Attempt {attempt} unparseable; triggering self-correction retry...",
+                text=(
+                    f"[CODER] Attempt {kw.get('attempt', 1)} unparseable; "
+                    "triggering self-correction retry..."
+                ),
                 line_type="recovery",
             )
             return fail("unparseable_output")
 
-        filename = str(parsed.get("filename") or file_hint).strip() or file_hint
+        from backend.orchestrator.schemas import safe_filename
+
+        if not isinstance(parsed.get("code"), str) or not isinstance(
+            parsed.get("filename", file_hint), str
+        ):
+            return fail("invalid_code_type")
+        try:
+            filename = safe_filename(str(parsed.get("filename") or file_hint))
+        except ValueError:
+            return fail("invalid_filename")
         code = str(parsed.get("code") or "")
         rationale = str(parsed.get("rationale") or "")
         if "\\n" in code:
             try:
                 import ast
+
                 ast.parse(code)
             except SyntaxError:
-                fixed = code.replace("\\\n", "\n").replace("\\n", "\n").replace('\"', '"').replace("\'", "'")
+                fixed = (
+                    code.replace("\\\n", "\n")
+                    .replace("\\n", "\n")
+                    .replace('"', '"')
+                    .replace("'", "'")
+                )
                 try:
                     ast.parse(fixed)
                     code = fixed
@@ -161,11 +228,18 @@ class Coder(Agent):
     @staticmethod
     def _infer_fname_lang(detected_tag: str, code_body: str) -> tuple[str, str]:
         ext_map = {
-            "c": (".c", "c"), "cpp": (".cpp", "cpp"), "c++": (".cpp", "cpp"),
-            "rust": (".rs", "rust"), "rs": (".rs", "rust"),
-            "go": (".go", "go"), "golang": (".go", "go"),
-            "javascript": (".js", "javascript"), "js": (".js", "javascript"),
-            "node": (".js", "javascript"), "python": (".py", "python"), "py": (".py", "python"),
+            "c": (".c", "c"),
+            "cpp": (".cpp", "cpp"),
+            "c++": (".cpp", "cpp"),
+            "rust": (".rs", "rust"),
+            "rs": (".rs", "rust"),
+            "go": (".go", "go"),
+            "golang": (".go", "go"),
+            "javascript": (".js", "javascript"),
+            "js": (".js", "javascript"),
+            "node": (".js", "javascript"),
+            "python": (".py", "python"),
+            "py": (".py", "python"),
         }
         if detected_tag in ext_map:
             ext, lang = ext_map[detected_tag]
@@ -178,7 +252,7 @@ class Coder(Agent):
             return "main.rs", "rust"
         return "main.py", "python"
 
-    def _parse_coder_reply(self, text: str) -> Optional[dict[str, Any]]:
+    def _parse_coder_reply(self, text: str) -> dict[str, Any] | None:
         if not text:
             return None
         # 1. try direct JSON
@@ -199,10 +273,14 @@ class Coder(Agent):
             except Exception:
                 pass
         # 3. aggressive fallback: broken JSON with unescaped newlines in "code"
-        code_m = re.search(r'"code"\s*:\s*"(.*?)"\s*(?:,\s*"(?:self_check|rationale|filename|language)"|\s*\})', s, re.DOTALL)
+        code_m = re.search(
+            r'"code"\s*:\s*"(.*?)"\s*(?:,\s*"(?:self_check|rationale|filename|language)"|\s*\})',
+            s,
+            re.DOTALL,
+        )
         if code_m:
             raw_code = code_m.group(1)
-            raw_code = raw_code.replace('\\n', '\n').replace('\\"', '"').replace('\\\\', '\\')
+            raw_code = raw_code.replace("\\n", "\n").replace('\\"', '"').replace("\\\\", "\\")
             filename_m = re.search(r'"filename"\s*:\s*"([^"]+)"', s)
             fname = filename_m.group(1) if filename_m else "main.py"
             ext = fname.rsplit(".", 1)[-1].lower() if "." in fname else "py"
@@ -214,9 +292,11 @@ class Coder(Agent):
                 "code": raw_code,
                 "self_check": {"handles_edge_cases": True, "covers_acceptance": True},
             }
-        
+
         # 4. JSON with markdown code block inside "code": ```lang ... ```
-        inside_fence = re.search(r'"code"\s*:\s*```(?P<lang>[a-zA-Z0-9_\+\-]+)?\s*\n(?P<code>.*?)\n```', text, re.DOTALL)
+        inside_fence = re.search(
+            r'"code"\s*:\s*```(?P<lang>[a-zA-Z0-9_\+\-]+)?\s*\n(?P<code>.*?)\n```', text, re.DOTALL
+        )
         if inside_fence:
             code_body = inside_fence.group("code")
             detected_tag = (inside_fence.group("lang") or "").lower()

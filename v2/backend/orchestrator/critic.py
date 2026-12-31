@@ -10,16 +10,16 @@ If total < ACCEPT_THRESHOLD the critic rejects and returns specific
 remediation guidance. The orchestrator loops back to the coder with that
 guidance. Otherwise the critic passes the code forward to the executor.
 """
+
 from __future__ import annotations
 
 import json
 import re
-from typing import Any, Optional
+from typing import Any
 
 from backend.orchestrator.base import Agent, AgentContext, fail, ok
 
-
-CRITIC_SYSTEM_PROMPT = """You are CRITIC — LLM-as-a-Judge for code across Python, C, C++, Rust, Go, and JavaScript.
+CRITIC_SYSTEM_PROMPT = """You are CRITIC — LLM-as-a-Judge for Python, C, C++, Rust, Go, and JS.
 
 You receive:
 - The user goal + acceptance criteria.
@@ -46,8 +46,8 @@ Rules:
 - For C/C++: verify pointer checks, buffer bounds, header completeness, and memory leaks.
 - A passing score requires `total >= 80`.
 - Do NOT suggest changes that contradict the goal.
-- Evaluate whether the code satisfies the current `subtask` (other files or test suites may be handled in subsequent subtasks).
-- If the `subtask` explicitly asks for a deliberately broken function/script (to test error recovery), ACCEPT it.
+- Evaluate whether code satisfies the current `subtask` (later subtasks handle extra files).
+- If the `subtask` explicitly asks for a broken function (to test error recovery), ACCEPT it.
 """
 
 
@@ -86,7 +86,30 @@ class Critic(Agent):
             "code": code,
         }
         if prior_issues:
-            user_payload["prior_issues"] = prior_issues
+            from backend import config
+            from backend.ai_agent.working_memory import compress_prompt_context
+
+            comp_on = bool(
+                ctx.scratch.get(
+                    "context_compression_enabled", config.CONTEXT_COMPRESSION_ENABLED
+                )
+            )
+            if comp_on:
+                comp = compress_prompt_context(
+                    goal=ctx.goal,
+                    acceptance=ctx.acceptance,
+                    prior_failures=list(prior_issues),
+                    max_history_chars=int(
+                        ctx.scratch.get("max_history_chars", config.CONTEXT_MAX_HISTORY_CHARS)
+                    ),
+                )
+                user_payload["prior_issues"] = comp["recent_failures"]
+                if comp["older_summary"]:
+                    user_payload["older_issues_summary"] = comp["older_summary"]
+            else:
+                user_payload["prior_issues"] = prior_issues
+
+        from backend.orchestrator.schemas import CriticVerdict
 
         reply = self._llm_chat(
             ctx,
@@ -94,6 +117,7 @@ class Critic(Agent):
                 {"role": "system", "content": CRITIC_SYSTEM_PROMPT},
                 {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
             ],
+            response_schema=CriticVerdict.model_json_schema(),
             stream=True,
             model_tier="fast_eval",
         )
@@ -102,19 +126,8 @@ class Critic(Agent):
             self.update_graph_node(ctx, node_id, status="error")
             return fail("unparseable_verdict")
 
-        total = int(verdict.get("total", 0))
-        axis_sum = sum(int(verdict.get(k, 0) or 0) for k in ("correctness", "edge_cases", "acceptance", "readability"))
-        if 0 < total <= 40 and total == axis_sum:
-            total = int(round(total * 2.5))
-        correctness = int(verdict.get("correctness", 0) or 0)
-        acceptance = int(verdict.get("acceptance", 0) or 0)
-        explicit_accept = str(verdict.get("verdict", "")).strip().upper() == "ACCEPT"
-        passes = (
-            bool(verdict.get("passes"))
-            or explicit_accept
-            or total >= self._threshold
-            or (total >= 70 and correctness >= 7 and acceptance >= 7)
-        )
+        total = verdict["total"]
+        passes = verdict["passes"] and verdict["verdict"] == "ACCEPT" and total >= self._threshold
         verdict_text = "ACCEPT" if passes else "REJECT"
 
         ctx.bus.emit(
@@ -168,19 +181,25 @@ class Critic(Agent):
 
     # ---------- parser ----------
 
-    def _parse_verdict(self, text: str) -> Optional[dict[str, Any]]:
+    def _parse_verdict(self, text: str) -> dict[str, Any] | None:
         s = self._strip(text)
         try:
-            return json.loads(s)
+            return self._validate(json.loads(s))
         except Exception:
             pass
         m = re.search(r"\{.*\}", text, re.DOTALL)
         if m:
             try:
-                return json.loads(m.group(0))
+                return self._validate(json.loads(m.group(0)))
             except Exception:
                 pass
         return None
+
+    @staticmethod
+    def _validate(value: Any) -> dict[str, Any]:
+        from backend.orchestrator.schemas import CriticVerdict
+
+        return CriticVerdict.model_validate(value).model_dump()
 
     @staticmethod
     def _strip(s: str) -> str:

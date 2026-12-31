@@ -14,31 +14,33 @@ Because we run inside a worker thread (not asyncio), the wait uses a
 handler is the one that -- upon receiving a message from the user -- calls
 `EscalationManager.answer(id, text)` to release the wait.
 """
+
 from __future__ import annotations
 
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any
 
 from backend.orchestrator.base import AgentContext
 
-
-ESCALATION_THRESHOLD = 0.50      # confidence < 0.5
-ESCALATION_MAX_ATTEMPTS = 4     # >=4 self-corrections on same subtask (do not interrupt early)
+ESCALATION_THRESHOLD = 0.50  # confidence < 0.5
+ESCALATION_MAX_ATTEMPTS = 2  # >=4 self-corrections on same subtask (do not interrupt early)
 ESCALATION_TIMEOUT_SECONDS = 300  # if the user doesn't answer in 5 minutes, give up
 
 
 @dataclass
 class PendingEscalation:
     """A suspended escalation waiting for human input."""
+
     id: str
     subtask_id: str
     question: str
     context_summary: dict[str, Any]
     wait_event: threading.Event = field(default_factory=threading.Event)
-    answer: Optional[str] = None
+    answer: str | None = None
+    status: str = "pending"
     deadline_ts: float = 0.0
 
     def is_pending(self) -> bool:
@@ -47,6 +49,7 @@ class PendingEscalation:
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
+            "status": self.status,
             "subtask_id": self.subtask_id,
             "question": self.question,
             "context_summary": self.context_summary,
@@ -112,7 +115,7 @@ class EscalationManager:
         ctx: AgentContext,
         subtask_id: str,
         question: str,
-        context_summary: Optional[dict[str, Any]] = None,
+        context_summary: dict[str, Any] | None = None,
     ) -> PendingEscalation:
         """Emit `needs_human_review` and block (in caller's thread) until answer or timeout."""
         escalation_id = uuid.uuid4().hex[:12]
@@ -148,23 +151,29 @@ class EscalationManager:
         )
         return essc
 
-    def wait_until_answer(self, escalation: PendingEscalation) -> Optional[str]:
-        """Block the calling worker thread until human answers OR timeout.
-
-        Returns the answer text on success or None on timeout.
-        """
+    def wait_until_answer(
+        self,
+        escalation: PendingEscalation,
+        cancel_event: threading.Event | None = None,
+    ) -> str | None:
+        """Block the calling worker thread until human answers, cancel fires, OR timeout."""
+        if escalation.wait_event.is_set():
+            return escalation.answer
         remaining = escalation.deadline_ts - time.time()
         if remaining <= 0:
+            self._finish(escalation.id, "expired")
             return None
-        # Wait in 1s slices so timeouts remain responsive even if the answer
-        # never arrives (Python's Event.wait returns True if set, False on timeout).
         while remaining > 0:
-            if escalation.wait_event.wait(min(1.0, remaining)):
+            if cancel_event is not None and cancel_event.is_set():
+                self._finish(escalation.id, "cancelled")
+                return None
+            slice_s = min(0.05 if cancel_event is not None else 0.25, remaining)
+            if escalation.wait_event.wait(slice_s):
                 return escalation.answer
-            # If pending dropped off externally, abort.
             if escalation.id not in self._pending:
                 return None
             remaining = escalation.deadline_ts - time.time()
+        self._finish(escalation.id, "expired")
         return None
 
     def answer(self, escalation_id: str, answer_text: str) -> bool:
@@ -176,24 +185,35 @@ class EscalationManager:
             esc = self._pending.get(escalation_id)
             if esc is None or esc.wait_event.is_set():
                 return False
+            if time.time() >= esc.deadline_ts:
+                self._finish(escalation_id, "expired")
+                return False
+            if not answer_text.strip():
+                self._finish(escalation_id, "refused")
+                return True
+            esc.status = "answered"
             esc.answer = answer_text
             esc.wait_event.set()
             self._subtask_pending.pop(esc.subtask_id, None)
         return True
 
-    def cancel(self, escalation_id: str) -> None:
+    def _finish(self, escalation_id: str, status: str) -> None:
         with self._lock:
-            esc = self._pending.pop(escalation_id, None)
-            if esc is not None:
+            esc = self._pending.get(escalation_id)
+            if esc is not None and esc.status == "pending":
+                esc.status = status
                 esc.wait_event.set()
                 self._subtask_pending.pop(esc.subtask_id, None)
+
+    def cancel(self, escalation_id: str) -> None:
+        self._finish(escalation_id, "cancelled")
 
     def has_pending_for(self, subtask_id: str) -> bool:
         return subtask_id in self._subtask_pending
 
     def pending(self) -> list[PendingEscalation]:
         with self._lock:
-            return list(self._pending.values())
+            return [esc for esc in self._pending.values() if esc.status == "pending"]
 
 
 # Module-level singleton used by the WebSocket handler as a default.

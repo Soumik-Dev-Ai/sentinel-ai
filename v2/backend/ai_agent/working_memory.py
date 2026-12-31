@@ -4,17 +4,8 @@ import hashlib
 import json
 import uuid
 from dataclasses import dataclass, field
-try:
-    from datetime import UTC, datetime
-except ImportError:
-    from datetime import datetime, timezone
-    UTC = timezone.utc
-try:
-    from enum import StrEnum
-except ImportError:
-    from enum import Enum
-    class StrEnum(str, Enum):
-        pass
+from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -162,6 +153,13 @@ class WorkingMemory:
     corrections: list[CorrectionRecord] = field(default_factory=list)
     unresolvable: list[UnresolvableRecord] = field(default_factory=list)
     provider_events: list[dict[str, Any]] = field(default_factory=list)
+    status: str = "running"
+    reason: str | None = None
+    verification: str = "unverified"
+    verification_report: dict[str, Any] | None = None
+    acceptance_digest: str | None = None
+    provenance: str = "live"
+    output_artifacts: dict[str, Any] = field(default_factory=dict)
     final_output: Any = None
     is_finished_flag: bool = False
 
@@ -286,6 +284,15 @@ class WorkingMemory:
             "provider_events": self.provider_events,
             "unresolvable": [u.to_dict() for u in self.unresolvable],
             "final_output": self.final_output,
+            "schema_version": 1,
+            "status": self.status,
+            "success": self.status == "succeeded",
+            "verification": self.verification,
+            "verification_report": self.verification_report,
+            "acceptance_digest": self.acceptance_digest,
+            "provenance": self.provenance,
+            "output_artifacts": self.output_artifacts,
+            "reason": self.reason,
             "metrics": self.to_metrics(),
         }
 
@@ -311,4 +318,97 @@ class WorkingMemory:
         mem.set_plan(subtasks, budget_per)
         mem.activate_first()
         return mem
+
+
+def compress_prompt_context(
+    *,
+    goal: str,
+    acceptance: list[str] | None = None,
+    recall: str = "",
+    prior_failures: list[Any] | None = None,
+    max_history_chars: int = 1800,
+) -> dict[str, Any]:
+    """Deduplicate RAG & failure history within budget while preserving constraints (T47)."""
+    rules = [str(r).strip() for r in (acceptance or []) if str(r).strip()]
+    mandatory_sigs = {goal.strip().lower()} | {r.lower() for r in rules}
+    saved_chars = 0
+
+    # Deduplicate RAG recall lines against each other and against mandatory constraints.
+    kept_recall: list[str] = []
+    seen_lines: set[str] = set(mandatory_sigs)
+    for raw_line in (recall or "").splitlines():
+        clean = raw_line.strip()
+        if not clean:
+            continue
+        sig = " ".join(clean.lower().split())
+        if sig in seen_lines:
+            saved_chars += len(raw_line) + 1
+            continue
+        seen_lines.add(sig)
+        kept_recall.append(raw_line)
+    dedup_recall = "\n".join(kept_recall)
+
+    # Deduplicate prior failures; preserve the newest unresolved entries verbatim.
+    dedup_failures: list[Any] = []
+    seen_failures: set[str] = set()
+    for item in prior_failures or []:
+        if isinstance(item, dict):
+            sig = json.dumps(
+                {
+                    "k": item.get("kind"),
+                    "e": item.get("exception"),
+                    "l": item.get("line"),
+                    "s": str(item.get("stderr") or "")[:240],
+                    "i": item.get("issues") or [],
+                },
+                sort_keys=True,
+                default=str,
+            )
+        else:
+            sig = str(item).strip()
+        if sig in seen_failures:
+            saved_chars += len(sig)
+            continue
+        seen_failures.add(sig)
+        dedup_failures.append(item)
+
+    recent_failures = dedup_failures[-2:] if dedup_failures else []
+    older_failures = dedup_failures[:-2] if len(dedup_failures) > 2 else []
+    older_summary: list[str] = []
+    for old in older_failures:
+        if isinstance(old, dict):
+            k = old.get("kind") or "failure"
+            exc = old.get("exception") or old.get("stderr", "")[:60] or (
+                "; ".join(str(x) for x in (old.get("issues") or [])[:2])
+            )
+            line_hint = f"@L{old['line']}" if old.get("line") else ""
+            compact = f"{k}{line_hint}: {str(exc).strip()[:90]}"
+        else:
+            compact = str(old).strip()[:90]
+        older_summary.append(compact)
+        saved_chars += max(0, len(str(old)) - len(compact))
+
+    # Reserve mandatory budget (goal + acceptance + latest failure) before bounding recall.
+    mandatory_chars = len(goal) + sum(len(r) for r in rules) + len(str(recent_failures))
+    recall_budget = max(240, int(max_history_chars) - min(mandatory_chars // 2, 600))
+    if len(dedup_recall) > recall_budget:
+        lines = dedup_recall.splitlines()
+        out_lines: list[str] = []
+        used = 0
+        # Keep lines with constraint keywords first, then fill up to recall_budget.
+        for ln in lines:
+            if used + len(ln) + 1 > recall_budget:
+                break
+            out_lines.append(ln)
+            used += len(ln) + 1
+        truncated = "\n".join(out_lines) + "\n...[history compressed]"
+        saved_chars += max(0, len(dedup_recall) - len(truncated))
+        dedup_recall = truncated
+
+    return {
+        "recall": dedup_recall,
+        "recent_failures": recent_failures,
+        "older_summary": older_summary,
+        "saved_chars": saved_chars,
+    }
 

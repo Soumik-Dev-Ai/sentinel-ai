@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+
 try:
     from datetime import UTC, datetime
 except ImportError:
-    from datetime import datetime, timezone
-    UTC = timezone.utc
+    from datetime import datetime
+    UTC = UTC
 from typing import Any
 
 from backend import config

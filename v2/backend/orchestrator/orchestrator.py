@@ -9,15 +9,17 @@ Workflow:
 The orchestrator emits graph_node / agent_started / agent_finished events so
 the live execution graph in the frontend can grow over time.
 """
+
 from __future__ import annotations
 
 import json
 import re
-import time
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import BaseModel
 
 from backend.orchestrator.base import Agent, AgentContext, fail, ok
-
+from backend.orchestrator.schemas import PathsResponse, SubtasksResponse
 
 ORCH_SYSTEM_PROMPT = """You are ORCHESTRATOR, the strategic planner of Sentinel AI 2.0.
 
@@ -60,7 +62,7 @@ Rules:
 - Order by confidence descending.
 """
 
-EXEC_PLAN_PROMPT = """Given the chosen approach below, expand it into a precise ordered list of subtasks for the team.
+EXEC_PLAN_PROMPT = """Given the chosen approach below, expand it into an ordered list of subtasks.
 
 CHOSEN APPROACH:
 {chosen}
@@ -68,22 +70,96 @@ CHOSEN APPROACH:
 Respond with ONLY a JSON object:
 {{
   "subtasks": [
-    {{"id": "S1", "desc": "concise description", "agent": "coder", "model_tier": "coding"}},
-    {{"id": "S2", "desc": "run unit tests", "agent": "executor", "model_tier": "fast_eval"}},
-    ...
+    {{
+      "id": "S1",
+      "desc": "implement and verify solution",
+      "agent": "coder",
+      "model_tier": "coding"
+    }}
   ]
 }}
 
 Rules:
 - IDs must be S1, S2, S3, ... in execution order.
-- `agent` must be one of: coder, executor, critic.
+- Each `coder` subtask owns writing its code AND sequential Critic review + Executor run.
+  Do NOT emit separate `critic` or trailing `executor` subtasks for the same file.
 - `model_tier` MUST be selected based on complexity:
-   * `strategic` - High intelligence needed (system architecture, distributed systems, high ambiguity)
+   * `strategic` - High intelligence (system architecture, distributed systems, high ambiguity)
    * `coding` - Deep code generation or logic refactoring
-   * `fast_eval` - Simple algorithmic tasks (e.g. binary search, sorting, factorial, basic utilities, test runners). Always use `fast_eval` for standard algorithms to conserve tokens and reduce latency.
-- Every `coder` subtask is automatically reviewed by Critic and executed by Executor in parallel — do NOT emit separate `critic` or `executor` subtasks.
-- Keep the plan minimal (1 `coder` subtask for a single script/algorithm; 2–3 max only for distinct modules). Never split a single file across multiple subtasks.
+   * `fast_eval` - Standard/simple tasks (sorting, binary search, utilities) to save tokens.
+- Only emit an `executor` subtask when running a separate test suite (`test_mode=True`).
+- Keep the plan minimal (1 `coder` subtask per script; 2-3 max for distinct modules).
 """
+
+_COMPLEX_RE = re.compile(
+    r"\b(?:multi[- ]?file|package|import chain|distributed|concurrent|async|asyncio|"
+    r"database|migration|api server|microservice|websocket|backoff|retry|matrix|"
+    r"linked list|adversarial|security|thread|lock)\b",
+    re.IGNORECASE,
+)
+_MODERATE_RE = re.compile(
+    r"\b(?:csv|json|yaml|sort|benchmark|unit test|pytest|class\b|binary search|"
+    r"regex|parse|graph|bfs|dfs|file|module|polyglot|rust|c\+\+|golang)\b",
+    re.IGNORECASE,
+)
+
+
+def classify_task_complexity(
+    goal: str,
+    acceptance: list[str] | None = None,
+    *,
+    has_deterministic_checks: bool = False,
+    input_files: list[str] | None = None,
+    expected_outputs: list[str] | None = None,
+    hidden_tests_dir: str | None = None,
+) -> tuple[Literal["simple", "moderate", "complex"], list[str]]:
+    """Classify goal complexity with auditable rules for Phase 08 routing (T46)."""
+    reasons: list[str] = []
+    clean_goal = (goal or "").strip()
+    rules = acceptance or []
+    n_inputs = len(input_files or [])
+    n_outputs = len(expected_outputs or [])
+
+    if hidden_tests_dir:
+        reasons.append("hidden_tests_fixture")
+    if n_inputs > 1:
+        reasons.append(f"multiple_inputs:{n_inputs}")
+    if n_outputs > 1:
+        reasons.append(f"multiple_outputs:{n_outputs}")
+    if _COMPLEX_RE.search(clean_goal):
+        reasons.append("complex_domain_keywords")
+    if len(clean_goal) > 320:
+        reasons.append(f"long_goal:{len(clean_goal)}")
+    if len(rules) > 3:
+        reasons.append(f"many_rules:{len(rules)}")
+    if not has_deterministic_checks:
+        reasons.append("no_deterministic_checks")
+
+    if any(
+        r.startswith(
+            ("hidden_tests", "multiple_", "complex_domain", "long_goal", "many_rules")
+        )
+        for r in reasons
+    ):
+        return "complex", reasons
+
+    if not has_deterministic_checks:
+        # Unchecked NL goals require full review + ToT safety.
+        return "complex", reasons
+
+    if n_inputs == 1 or n_outputs == 1 or len(clean_goal) > 180 or _MODERATE_RE.search(clean_goal):
+        if n_inputs == 1:
+            reasons.append("single_input_file")
+        if n_outputs == 1:
+            reasons.append("single_output_file")
+        if len(clean_goal) > 180:
+            reasons.append("medium_goal_length")
+        if _MODERATE_RE.search(clean_goal):
+            reasons.append("moderate_domain_keywords")
+        return "moderate", reasons
+
+    reasons.append("single_file_deterministic_simple")
+    return "simple", reasons
 
 
 class Orchestrator(Agent):
@@ -112,33 +188,40 @@ class Orchestrator(Agent):
                 {"role": "system", "content": ORCH_SYSTEM_PROMPT},
                 {
                     "role": "user",
-                    "content": json.dumps({
-                        "goal": ctx.goal,
-                        "acceptance": ctx.acceptance,
-                    }, ensure_ascii=False),
+                    "content": json.dumps(
+                        {
+                            "goal": ctx.goal,
+                            "acceptance": ctx.acceptance,
+                        },
+                        ensure_ascii=False,
+                    ),
                 },
             ],
+            response_schema=PathsResponse.model_json_schema(),
             stream=False,
         )
         paths = self._parse_paths(paths_reply.thought or "")
         if not paths:
-            # Resilient fallback: synthesize direct execution plan instead of crashing
-            ctx.bus.emit("terminal_line", text="[ORCH] Notice: Synthesizing direct execution plan from goal", line_type="info")
-            paths = [
-                {
-                    "id": "P1",
-                    "description": f"Direct implementation: {ctx.goal[:60]}",
-                    "steps": [
-                        f"Implement solution: {ctx.goal}",
-                        f"Run and verify tests for: {ctx.goal}",
-                    ],
-                    "confidence": 0.90,
-                    "rationale": "Direct execution plan",
-                    "risks": [],
-                }
-            ]
+            repair = self._llm_chat(
+                ctx,
+                messages=[
+                    {"role": "system", "content": ORCH_SYSTEM_PROMPT},
+                    {
+                        "role": "user",
+                        "content": json.dumps(
+                            {
+                                "goal": ctx.goal,
+                                "repair": "Return a complete paths object matching the schema.",
+                            }
+                        ),
+                    },
+                ],
+                stream=False,
+            )
+            paths = self._parse_paths(repair.thought or "")
+        if not paths:
+            return fail("invalid_paths")
 
-        # Show all 3 candidates as graph children.
         for i, p in enumerate(paths):
             self.add_graph_node(
                 ctx,
@@ -169,34 +252,50 @@ class Orchestrator(Agent):
         exec_reply = self._llm_chat(
             ctx,
             messages=[
-                {"role": "system", "content": EXEC_PLAN_PROMPT.format(chosen=chosen.get("description", ""))},
+                {
+                    "role": "system",
+                    "content": EXEC_PLAN_PROMPT.format(chosen=chosen.get("description", "")),
+                },
                 {
                     "role": "user",
-                    "content": json.dumps({
-                        "goal": ctx.goal,
-                        "acceptance": ctx.acceptance,
-                        "chosen_path_steps": chosen.get("steps", []),
-                    }, ensure_ascii=False),
+                    "content": json.dumps(
+                        {
+                            "goal": ctx.goal,
+                            "acceptance": ctx.acceptance,
+                            "chosen_path_steps": chosen.get("steps", []),
+                        },
+                        ensure_ascii=False,
+                    ),
                 },
             ],
+            response_schema=SubtasksResponse.model_json_schema(),
             stream=False,
         )
         subtasks = self._parse_subtasks(exec_reply.thought or "")
 
         if not subtasks:
-            # Fallback: use the steps already in the chosen path.
-            subtasks = [
-                {
-                    "id": f"S{i+1}", 
-                    "desc": s, 
-                    "agent": "coder" if i % 2 == 0 else "executor",
-                    "model_tier": "coding" if i % 2 == 0 else "fast_eval"
-                }
-                for i, s in enumerate(chosen.get("steps", []))
-            ]
+            repair = self._llm_chat(
+                ctx,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": EXEC_PLAN_PROMPT.format(chosen=chosen["description"]),
+                    },
+                    {
+                        "role": "user",
+                        "content": json.dumps(
+                            {
+                                "goal": ctx.goal,
+                                "repair": "Return a complete subtasks object with unique IDs.",
+                            }
+                        ),
+                    },
+                ],
+                stream=False,
+            )
+            subtasks = self._parse_subtasks(repair.thought or "")
         if not subtasks:
-            self.update_graph_node(ctx, root_id, status="error")
-            return fail("no_subtasks_produced")
+            return fail("invalid_subtasks")
 
         for s in subtasks:
             sid = str(s.get("id") or f"S{len(subtasks)} ")
@@ -222,79 +321,30 @@ class Orchestrator(Agent):
     # ---------- parsing helpers ----------
 
     def _parse_paths(self, text: str) -> list[dict[str, Any]]:
-        cleaned = self._strip_codefence(text)
-        # 1. Direct JSON parse
-        try:
-            data = json.loads(cleaned)
-            if isinstance(data, dict):
-                for k in ("paths", "approaches", "options", "plans"):
-                    if isinstance(data.get(k), list) and data[k]:
-                        return [p for p in data[k] if isinstance(p, dict)]
-            elif isinstance(data, list) and data:
-                return [p for p in data if isinstance(p, dict)]
-        except Exception:
-            pass
+        from backend.orchestrator.schemas import PlanPath
 
-        # 2. Greedy regex block
-        m = re.search(r"\{.*\}", text, re.DOTALL)
-        if m:
-            try:
-                data = json.loads(m.group(0))
-                if isinstance(data, dict):
-                    for k in ("paths", "approaches", "options", "plans"):
-                        if isinstance(data.get(k), list) and data[k]:
-                            return [p for p in data[k] if isinstance(p, dict)]
-                elif isinstance(data, list) and data:
-                    return [p for p in data if isinstance(p, dict)]
-            except Exception:
-                pass
-
-        # 3. Individual path object regex extraction (robust to truncated JSON)
-        path_objs = []
-        for obj_m in re.finditer(r'\{[^{}]*"id"\s*:\s*"(?P<id>P\d+)"[^{}]*"steps"\s*:\s*\[(?P<steps>[^\]]*)\][^{}]*\}', text, re.DOTALL):
-            try:
-                p_id = obj_m.group("id")
-                raw_steps = obj_m.group("steps")
-                steps = [s.strip().strip('"').strip("'") for s in raw_steps.split(",") if s.strip()]
-                path_objs.append({
-                    "id": p_id,
-                    "description": f"Approach {p_id}",
-                    "steps": steps or ["implement solution", "run tests"],
-                    "confidence": 0.85,
-                })
-            except Exception:
-                pass
-        if path_objs:
-            return path_objs
-
-        return []
+        return self._parse_validated(text, "paths", PlanPath)
 
     def _parse_subtasks(self, text: str) -> list[dict[str, Any]]:
-        cleaned = self._strip_codefence(text)
-        try:
-            data = json.loads(cleaned)
-            if isinstance(data, dict):
-                for k in ("subtasks", "tasks", "steps"):
-                    if isinstance(data.get(k), list) and data[k]:
-                        return list(data[k])
-            elif isinstance(data, list) and data:
-                return list(data)
-        except Exception:
-            pass
+        from backend.orchestrator.schemas import Subtask
 
-        m = re.search(r"\{.*\}", text, re.DOTALL)
-        if m:
-            try:
-                data = json.loads(m.group(0))
-                if isinstance(data, dict):
-                    for k in ("subtasks", "tasks", "steps"):
-                        if isinstance(data.get(k), list) and data[k]:
-                            return list(data[k])
-                elif isinstance(data, list) and data:
-                    return list(data)
-            except Exception:
-                pass
-        return []
+        return self._parse_validated(text, "subtasks", Subtask)
+
+    def _parse_validated(
+        self, text: str, key: str, schema: type[BaseModel]
+    ) -> list[dict[str, Any]]:
+        try:
+            data = json.loads(self._strip_codefence(text))
+            if not isinstance(data, dict) or not isinstance(data.get(key), list):
+                return []
+            items = [
+                schema.model_validate(item).model_dump(exclude_none=True) for item in data[key]
+            ]
+            if not items or len({item["id"] for item in items}) != len(items):
+                return []
+            return items
+        except (ValueError, TypeError):
+            return []
 
     @staticmethod
     def _strip_codefence(s: str) -> str:

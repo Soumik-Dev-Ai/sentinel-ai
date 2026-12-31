@@ -10,19 +10,21 @@ Design goals
 * Be thread-safe (agents run inside a ThreadPoolExecutor invoked from the
   async event loop of FastAPI).
 """
+
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field, asdict
-from typing import Any, Callable, Optional
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
 
 from backend.llm.contracts import Reply
 from backend.llm.router import LLMRouter
-from backend.orchestrator.cost import CostTracker
 from backend.memory.vector_store import VectorStore
-
+from backend.orchestrator.cost import CostTracker
 
 # -----------------------------------------------------------------------------
 # Event types
@@ -30,25 +32,25 @@ from backend.memory.vector_store import VectorStore
 
 # All event types pushed to the frontend over the WebSocket.
 EVENT_TYPES = {
-    "agent_started",         # agent phase started (planning / writing / judging / executing)
-    "agent_finished",         # agent phase finished
-    "agent_stream",           # streaming token from an agent
-    "graph_node",             # add or update a node in the execution graph
-    "graph_edge",             # add an edge in the execution graph
-    "critic_verdict",         # critic produced a score
-    "code_written",           # coder wrote a file
-    "code_executed",          # executor produced stdout/stderr
-    "retry_strategy",         # retry router chose a strategy
-    "needs_human_review",     # escalation to human-in-the-loop
-    "resume_from_human",      # human answered an escalation
-    "telemetry_update",       # token / cost snapshot
-    "memory_stored",          # a memory was written to the vector db
-    "memory_recall",          # memory was retrieved from the vector db
-    "terminal_line",          # free-form log line
-    "step_recorded",          # generic milestone record (compat w/ legacy UI)
-    "correction_applied",     # generic correction (compat w/ legacy UI)
-    "completed",              # the whole run is done
-    "error",                  # fatal error
+    "agent_started",  # agent phase started (planning / writing / judging / executing)
+    "agent_finished",  # agent phase finished
+    "agent_stream",  # streaming token from an agent
+    "graph_node",  # add or update a node in the execution graph
+    "graph_edge",  # add an edge in the execution graph
+    "critic_verdict",  # critic produced a score
+    "code_written",  # coder wrote a file
+    "code_executed",  # executor produced stdout/stderr
+    "retry_strategy",  # retry router chose a strategy
+    "needs_human_review",  # escalation to human-in-the-loop
+    "resume_from_human",  # human answered an escalation
+    "telemetry_update",  # token / cost snapshot
+    "memory_stored",  # a memory was written to the vector db
+    "memory_recall",  # memory was retrieved from the vector db
+    "terminal_line",  # free-form log line
+    "step_recorded",  # generic milestone record (compat w/ legacy UI)
+    "correction_applied",  # generic correction (compat w/ legacy UI)
+    "completed",  # the whole run is done
+    "error",  # fatal error
 }
 
 
@@ -59,6 +61,7 @@ class AgentEvent:
     `ts` is set automatically; `seq` is assigned by the EventBus so the
     frontend can defensively re-sort if needed.
     """
+
     type: str
     payload: dict[str, Any] = field(default_factory=dict)
     ts: float = field(default_factory=time.time)
@@ -76,6 +79,7 @@ class AgentEvent:
 # Event Bus
 # -----------------------------------------------------------------------------
 
+
 class EventBus:
     """Thread-safe publish/subscribe bus for AgentEvents.
 
@@ -87,6 +91,8 @@ class EventBus:
         self._lock = threading.Lock()
         self._subs: list[Callable[[AgentEvent], None]] = []
         self._seq = 0
+        self.run_id: str | None = None
+        self.attempt_id: str | None = None
 
     def subscribe(self, cb: Callable[[AgentEvent], None]) -> None:
         with self._lock:
@@ -101,13 +107,13 @@ class EventBus:
         with self._lock:
             self._seq += 1
             event.seq = self._seq
+            event.payload.setdefault("run_id", self.run_id)
+            event.payload.setdefault("attempt_id", self.attempt_id)
             subs = list(self._subs)
         for cb in subs:
-            try:
-                cb(event)
-            except Exception:
+            with contextlib.suppress(Exception):
                 # Never let a slow/crashing subscriber break the agent.
-                pass
+                cb(event)
 
     def emit(self, type_: str, **payload: Any) -> AgentEvent:
         """Convenience helper: build + publish."""
@@ -120,9 +126,11 @@ class EventBus:
 # Execution context (passed to all agents)
 # -----------------------------------------------------------------------------
 
+
 @dataclass
 class AgentContext:
     """Everything an agent needs to do its job without touching globals."""
+
     goal: str
     acceptance: list[str]
     workspace: Any  # pathlib.Path
@@ -135,7 +143,7 @@ class AgentContext:
     subtask_id: str = ""
     subtask_desc: str = ""
     model_tier: str = "strategic"
-    path_to_file: Optional[str] = None  # current file under work
+    path_to_file: str | None = None  # current file under work
     # mutable scratch pad shared across agents
     scratch: dict[str, Any] = field(default_factory=dict)
 
@@ -143,6 +151,7 @@ class AgentContext:
 # -----------------------------------------------------------------------------
 # Base Agent
 # -----------------------------------------------------------------------------
+
 
 class Agent:
     """Common agent shape — subclassed by Orchestrator / Coder / Critic / Executor.
@@ -163,57 +172,188 @@ class Agent:
         self,
         ctx: AgentContext,
         messages: list[dict[str, Any]],
-        tools: Optional[list[dict[str, Any]]] = None,
+        tools: list[dict[str, Any]] | None = None,
         stream: bool = True,
-        model_tier: Optional[str] = None,
+        model_tier: str | None = None,
+        response_schema: dict[str, Any] | None = None,
     ) -> Reply:
-        """Wrap router.chat with telemetry + cost tracking."""
+        """Wrap router.chat with reservation, cancel/deadline checks, and reconciliation."""
+        from backend.orchestrator.cost import BudgetExceededError
         from backend.telemetry.tracing import agent_span
+
+        cancel_ev = ctx.scratch.get("cancel_event")
+        if cancel_ev is not None and cancel_ev.is_set():
+            raise RuntimeError("Cancelled before LLM call")
+        deadline_mono = ctx.scratch.get("deadline_monotonic")
+        if deadline_mono is not None and time.monotonic() >= float(deadline_mono):
+            raise RuntimeError("Wall deadline exhausted before LLM call")
+
         tier = model_tier or ctx.model_tier
-        with agent_span(
-            self.name,
-            subtask_id=ctx.subtask_id,
-            model_tier=tier,
-        ) as span:
-            reply = ctx.router.chat(
-                messages,
-                tools=tools,
-                stream_callback=(self._make_stream_cb(ctx) if stream else None),
-                model_tier=tier,
+        call_id = f"{ctx.run_id}:{self.name}:{uuid.uuid4().hex[:8]}"
+        from backend import config as runtime_config
+
+        est_in = self._estimate_tokens(messages)
+        import inspect
+
+        active_provider = ""
+        active_model = ""
+        active_cap = 0
+        root_id = call_id
+
+        def reserve_attempt(provider: Any, identity: str) -> int:
+            nonlocal call_id, active_provider, active_model, active_cap
+            if active_cap:
+                ctx.cost.reconcile(
+                    call_id,
+                    agent=self.name,
+                    provider=active_provider,
+                    model=active_model,
+                    input_tokens=est_in,
+                    output_tokens=0,
+                    usage_provenance="unknown",
+                    failed=True,
+                )
+                active_cap = 0
+            call_id = identity
+            active_provider = getattr(provider, "name", "router")
+            active_model = runtime_config.shared_model(active_provider) or (
+                getattr(provider, "_model", None) or getattr(provider, "model", None) or "default"
             )
-            # Use the router's tracked last-successful provider/model (streaming
-            # providers frequently return empty usage dicts, so we rely on the
-            # router itself to tell us who answered).
+            reservation = ctx.cost.reserve(
+                call_id,
+                agent=self.name,
+                model=active_model,
+                estimated_input_tokens=est_in,
+                max_output_tokens=int(ctx.scratch.get("reserve_max_output_tokens") or 4096),
+                clamp=True,
+            )
+            active_cap = reservation.max_output_tokens
+            return active_cap
+
+        lifecycle = ctx.scratch.get("lifecycle_tracker")
+        run_provider_events = ctx.scratch.setdefault("provider_events", [])
+        pre_event_len = len(run_provider_events)
+        t0 = time.monotonic()
+        with agent_span(self.name, subtask_id=ctx.subtask_id, model_tier=tier) as span:
+            reply: Reply | None = None
+            failed_call = False
+            try:
+                sig = inspect.signature(ctx.router.chat)
+                opts: dict[str, Any] = {
+                    "tools": tools,
+                    "response_schema": response_schema,
+                    "stream_callback": self._make_stream_cb(ctx) if stream else None,
+                    "model_tier": tier,
+                    "cancel_event": cancel_ev,
+                    "deadline_monotonic": deadline_mono,
+                    "event_sink": run_provider_events,
+                    "call_id": root_id,
+                }
+                if "reserve_attempt" in sig.parameters:
+                    opts["reserve_attempt"] = reserve_attempt
+                else:
+                    opts["max_tokens"] = reserve_attempt(ctx.router, root_id)
+                if not any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    opts = {k: v for k, v in opts.items() if k in sig.parameters}
+                reply = ctx.router.chat(messages, **opts)
+            except Exception as exc:
+                failed_call = True
+                if not isinstance(exc, BudgetExceededError):
+                    if lifecycle is not None:
+                        lifecycle.inc_counter("provider_failures", 1)
+                    ctx.cost.reconcile(
+                        call_id,
+                        agent=self.name,
+                        provider=active_provider or "router",
+                        model=active_model or "unknown",
+                        input_tokens=est_in,
+                        output_tokens=0,
+                        usage_provenance="estimated",
+                        failed=True,
+                    )
+                else:
+                    ctx.cost.release(call_id)
+                raise
+            finally:
+                if lifecycle is not None:
+                    stage = (
+                        "planning"
+                        if self.name == "orchestrator"
+                        else ("criticism" if self.name == "critic" else "generation")
+                    )
+                    lifecycle.record_interval(
+                        stage, t0, time.monotonic(), attempt_id=ctx.subtask_id or None
+                    )
+                    lifecycle.inc_counter("model_calls", 1)
+                    delta_sw = max(0, len(run_provider_events) - pre_event_len)
+                    if delta_sw:
+                        lifecycle.inc_counter("provider_switches", delta_sw)
+
+            assert reply is not None
             provider_name = ctx.router.last_successful_provider or ""
             model_name = ctx.router.last_successful_model or ""
-            usage = reply.usage or {}
-            if usage:
-                model_name = usage.get("model", model_name or "default")
-                provider_name = usage.get("provider", provider_name or "router")
+            raw_usage = dict(reply.usage or {})
+            if raw_usage:
+                model_name = str(raw_usage.get("model") or model_name or "default")
+                provider_name = str(raw_usage.get("provider") or provider_name or "router")
+                if "input_tokens" not in raw_usage and "prompt_tokens" not in raw_usage:
+                    raw_usage["input_tokens"] = est_in
+                    raw_usage["usage_provenance"] = "estimated"
             else:
-                # Fallback token estimate when provider omits usage stats.
-                in_toks = self._estimate_tokens(messages)
                 out_toks = max(1, len((reply.thought or "").split()))
-                usage = {
-                    "input_tokens": in_toks, "output_tokens": out_toks,
-                    "model": model_name, "provider": provider_name,
+                raw_usage = {
+                    "input_tokens": est_in,
+                    "output_tokens": out_toks,
+                    "model": model_name or "unknown",
+                    "provider": provider_name or "router",
+                    "usage_provenance": "estimated",
                 }
-            ctx.cost.record_from_reply(
+            record = ctx.cost.reconcile(
+                call_id,
                 agent=self.name,
-                provider=provider_name or model_name,
-                model=model_name or "default",
-                reply_usage=usage,
+                provider=provider_name or model_name or "router",
+                model=model_name or "unknown",
+                input_tokens=int(
+                    raw_usage.get("input_tokens", raw_usage.get("prompt_tokens", est_in))
+                ),
+                output_tokens=(
+                    int(raw_usage["output_tokens"])
+                    if "output_tokens" in raw_usage
+                    else (
+                        int(raw_usage["completion_tokens"])
+                        if "completion_tokens" in raw_usage
+                        else None
+                    )
+                ),
+                usage_provenance=raw_usage.get("usage_provenance", "measured"),
+                failed=failed_call,
+                cached=bool(raw_usage.get("cached") or raw_usage.get("cached_tokens", 0) > 0),
             )
+            if record.output_tokens > active_cap:
+                raise BudgetExceededError("provider exceeded completion cap")
+            if (
+                ctx.cost.budget.max_total_cost_usd is not None
+                and ctx.cost.snapshot()["total_cost_usd"] > ctx.cost.budget.max_total_cost_usd
+            ):
+                raise BudgetExceededError("provider exceeded cost budget")
+            if (
+                ctx.cost.budget.max_total_tokens is not None
+                and ctx.cost.snapshot()["total_tokens"] > ctx.cost.budget.max_total_tokens
+            ):
+                raise BudgetExceededError("provider exceeded reserved tokens")
             span.set_attribute("provider", provider_name or model_name)
             span.set_attribute("model", model_name or "default")
-            span.set_attribute("tokens.input", usage.get("input_tokens", 0))
-            span.set_attribute("tokens.output", usage.get("output_tokens", 0))
+            span.set_attribute("tokens.input", raw_usage.get("input_tokens", 0))
+            span.set_attribute("tokens.output", raw_usage.get("output_tokens", 0))
             return reply
 
     def _estimate_tokens(self, messages: list[dict[str, Any]]) -> int:
         """Rough token estimate when the provider omits usage stats."""
         try:
-            import tiktoken  # type: ignore[import-not-found]
+            import tiktoken
+
             enc = tiktoken.get_encoding("cl100k_base")
         except Exception:
             return sum(len((m.get("content") or "").split()) for m in messages)
@@ -229,14 +369,16 @@ class Agent:
         return total
 
     def _make_stream_cb(self, ctx: AgentContext) -> Callable[[str, str], None]:
-        def _cb(kind: str, token: str) -> None:
+        def _cb(kind: str, token: str, call_id: str | None = None) -> None:
             ctx.bus.emit(
                 "agent_stream",
                 agent=self.name,
                 kind=kind,  # "thought" or "action"
                 token=token,
+                call_id=call_id,
                 ts=time.time(),
             )
+
         return _cb
 
     # ---------- graph helpers ----------
@@ -248,8 +390,8 @@ class Agent:
         label: str,
         agent: str,
         status: str = "active",
-        parent: Optional[str] = None,
-        meta: Optional[dict[str, Any]] = None,
+        parent: str | None = None,
+        meta: dict[str, Any] | None = None,
     ) -> None:
         """Tell the frontend to render a node in the execution graph."""
         payload = {
@@ -288,6 +430,7 @@ class Agent:
 # -----------------------------------------------------------------------------
 # Result envelope shape used across agents
 # -----------------------------------------------------------------------------
+
 
 def ok(**payload: Any) -> dict[str, Any]:
     return {"ok": True, **payload}

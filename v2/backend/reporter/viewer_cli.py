@@ -8,20 +8,59 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from backend.run_contracts import extract_canonical_evidence
+
 
 def render_run(log_data: dict[str, Any], console: Console | None = None) -> None:
     console = console or Console()
+    evidence = extract_canonical_evidence(log_data)
 
-    goal = log_data.get("goal") or {}
+    goal = log_data.get("goal")
+    goal_text = goal.get("spec", "N/A") if isinstance(goal, dict) else str(goal or "N/A")
+    prov = evidence["provenance"]
+    prov_label = "Historical · legacy" if prov == "legacy" else prov
+    reason_line = f"\n[bold]Reason:[/bold] {evidence['reason']}" if evidence.get("reason") else ""
+
     console.print(
         Panel(
-            f"[bold]Goal:[/bold] {goal.get('spec', 'N/A')}\n"
-            f"[bold]Run ID:[/bold] {log_data.get('run_id', '?')}\n"
+            f"[bold]Goal:[/bold] {goal_text}\n"
+            f"[bold]Outcome:[/bold] {evidence['status']} · "
+            f"verification={evidence['verification']} · provenance={prov_label}"
+            f"{reason_line}\n"
+            f"[bold]Run ID:[/bold] {evidence['run_id']}\n"
             f"[bold]Final Output:[/bold] {str(log_data.get('final_output', 'N/A'))[:200]}",
             title="Agent Run Summary",
             border_style="cyan",
         )
     )
+
+    if evidence["failed_assertions"]:
+        fail_table = Table(title="Failed Verification Assertions", show_lines=True)
+        fail_table.add_column("Assertion")
+        fail_table.add_column("Expected")
+        fail_table.add_column("Observed")
+        fail_table.add_column("Reason")
+        for fa in evidence["failed_assertions"]:
+            fail_table.add_row(
+                str(fa.get("name", "?")),
+                str(fa.get("expected", ""))[:80],
+                str(fa.get("observed", ""))[:80],
+                str(fa.get("reason", "")),
+            )
+        console.print(fail_table)
+
+    if evidence["artifacts"]:
+        art_table = Table(title="Artifacts")
+        art_table.add_column("Path")
+        art_table.add_column("Info")
+        for path, info in evidence["artifacts"].items():
+            detail = (
+                f"{info.get('byte_count', '?')} bytes"
+                if isinstance(info, dict)
+                else f"{len(str(info))} chars"
+            )
+            art_table.add_row(str(path), detail)
+        console.print(art_table)
 
     steps = log_data.get("steps", [])
     step_table = Table(title="Steps", show_lines=True)

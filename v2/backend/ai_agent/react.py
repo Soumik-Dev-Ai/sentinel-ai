@@ -39,8 +39,10 @@ def build_system_prompt(memory: WorkingMemory, tools: list[ToolProtocol]) -> str
         f"For each step, you MUST:\n"
         f"1. THINK: Explain your reasoning about what to do next and why.\n"
         f"2. ACT: Call exactly one tool to execute your action.\n\n"
-        f"CRITICAL: If you are generating or editing code, you MUST use the write_file tool to save it to the workspace. DO NOT output the raw code directly in your thought message!\n"
-        f"IMPORTANT: You MUST format your entire response as a single, valid JSON block containing 'thought' and 'action' keys. Do NOT use native tool calling APIs, just output the JSON block.\n"
+        "CRITICAL: If you are generating or editing code, you MUST use write_file "
+        "to save it to the workspace. DO NOT output raw code in thought messages!\n"
+        "IMPORTANT: Format your entire response as a single JSON block containing "
+        "'thought' and 'action' keys. Do NOT use native tool calling APIs.\n"
         f"Example:\n"
         f"{{\n"
         f"  \"thought\": \"I need to read the file first to understand the codebase.\",\n"
@@ -102,21 +104,23 @@ def react_step(
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_msg},
     ]
-    
+
     reply = router.chat(messages, tools=tool_specs, stream_callback=stream_callback)
     reply = _parse_reply(reply)
-    
+
     if reply.action is None:
         raw_output = (reply.thought or "").strip()
         retry_msg = (
-            "You did NOT provide a valid tool call. You MUST format your response as a valid JSON block containing 'thought' and 'action' keys.\n"
+            "You did NOT provide a valid tool call. Format your response as a valid "
+            "JSON block containing 'thought' and 'action' keys.\n"
             f"Available tools: [{', '.join(t.name for t in tools)}]\n"
-            "Your previous output could not be parsed into an action. Here it is so you can fix it:\n"
+            "Your previous output could not be parsed into an action. "
+            "Here it is so you can fix it:\n"
             f"---\n{raw_output}\n---"
         )
         messages.append({"role": "assistant", "content": reply.thought or ""})
         messages.append({"role": "user", "content": retry_msg})
         reply = router.chat(messages, tools=tool_specs, stream_callback=stream_callback)
         reply = _parse_reply(reply)
-        
+
     return reply

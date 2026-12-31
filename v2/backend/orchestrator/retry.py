@@ -14,22 +14,24 @@ from __future__ import annotations
 
 import enum
 import random
-import time
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any
 
 
-class FailureCategory(str, enum.Enum):
+class FailureCategory(enum.StrEnum):
     SYNTAX = "syntax"
     LOGIC = "logic"
     EXTERNAL = "external"
+    SETUP = "setup"
+    INVALID_OUTPUT = "invalid_output"
     UNKNOWN = "unknown"
 
 
-class Strategy(str, enum.Enum):
+class Strategy(enum.StrEnum):
     LINE_PATCH = "line_patch"
     FULL_REWRITE = "full_rewrite"
     BACKOFF = "backoff"
+    ABORT = "abort"
     NONE = "none"
 
 
@@ -38,7 +40,7 @@ class Failure:
     """Unified failure descriptor produced by the Executor."""
     category: FailureCategory
     exception: str
-    line: Optional[int]
+    line: int | None
     stderr: str
     stdout: str = ""
     exit_code: int = -1
@@ -52,15 +54,25 @@ class StrategyResult:
     wait_seconds: float = 0.0
     guidance: str = ""
     attempt_index: int = 0
-    historical_rate: Optional[float] = None  # RAG success rate for this signature
+    historical_rate: float | None = None  # RAG success rate for this signature
 
 
-# Mapping from category -> default strategy
 _CATEGORY_TO_STRATEGY = {
     FailureCategory.SYNTAX: Strategy.LINE_PATCH,
     FailureCategory.LOGIC: Strategy.FULL_REWRITE,
     FailureCategory.EXTERNAL: Strategy.BACKOFF,
+    FailureCategory.SETUP: Strategy.ABORT,
+    FailureCategory.INVALID_OUTPUT: Strategy.LINE_PATCH,
     FailureCategory.UNKNOWN: Strategy.FULL_REWRITE,
+}
+
+_SETUP_REASONS = {
+    "missing_input",
+    "missing_hidden_tests",
+    "missing_workspace",
+    "isolation_unavailable",
+    "manifest_invalid",
+    "output_invalid",
 }
 
 
@@ -85,13 +97,71 @@ _EXTERNAL_ERRORS = {
 
 
 def classify(execution_result: dict[str, Any]) -> Failure:
-    """Build a `Failure` from the executor's result envelope."""
-    if "safety_violation" in str(execution_result.get("reason", "")) or "safety_violation" in str(execution_result.get("error_type", "")):
+    """Build a `Failure` from the executor's or verification report's result envelope."""
+    reason_raw = str(execution_result.get("reason") or "")
+    limit_reason = str(execution_result.get("limit_reason") or "")
+    stage = str(execution_result.get("stage") or "")
+
+    if reason_raw in _SETUP_REASONS or reason_raw.startswith("runtime_unavailable"):
         return Failure(
-            category=FailureCategory.LOGIC,  # treat as logic error → full rewrite
+            category=FailureCategory.SETUP,
+            exception=reason_raw or "SetupError",
+            line=None,
+            stderr=str(execution_result.get("stderr") or reason_raw),
+            stdout=str(execution_result.get("stdout") or ""),
+            exit_code=int(execution_result.get("exit_code", 1)),
+            suggestions=["Fix missing fixture, manifest, or runtime configuration before retry."],
+        )
+
+    if reason_raw == "invalid_model_output":
+        return Failure(
+            category=FailureCategory.INVALID_OUTPUT,
+            exception="InvalidModelOutput",
+            line=None,
+            stderr=str(execution_result.get("stderr") or "Model returned invalid or empty JSON"),
+            suggestions=["Return strict JSON matching the schema."],
+        )
+
+    verif_rep = execution_result.get("verification_report")
+    if isinstance(verif_rep, dict) and verif_rep.get("verification") == "failed":
+        failed_checks = [
+            c
+            for c in verif_rep.get("checks", [])
+            if isinstance(c, dict) and c.get("status") == "failed"
+        ]
+        summary_lines = [
+            f"{c.get('name')}: expected {c.get('expected')}, "
+            f"observed {c.get('observed')} ({c.get('reason')})"
+            for c in failed_checks[:4]
+        ]
+        if verif_rep.get("failure_stage") == "setup":
+            return Failure(
+                category=FailureCategory.SETUP,
+                exception=str(verif_rep.get("reason") or "missing_input"),
+                line=None,
+                stderr="\n".join(summary_lines) or "Setup check failed",
+                stdout=str(execution_result.get("stdout") or ""),
+                exit_code=int(execution_result.get("exit_code", 1)),
+                suggestions=summary_lines,
+            )
+        return Failure(
+            category=FailureCategory.LOGIC,
+            exception=f"VerificationFailed:{verif_rep.get('reason') or 'check'}",
+            line=None,
+            stderr="\n".join(summary_lines) or str(execution_result.get("stderr") or ""),
+            stdout=str(execution_result.get("stdout") or ""),
+            exit_code=int(execution_result.get("exit_code", 0)),
+            suggestions=summary_lines,
+        )
+
+    if "safety_violation" in reason_raw or "safety_violation" in str(
+        execution_result.get("error_type", "")
+    ):
+        return Failure(
+            category=FailureCategory.LOGIC,
             exception="SafetyViolation",
-            stderr="Code contains dangerous patterns. Rewrite without: " + 
-                   ", ".join(v["pattern"] for v in execution_result.get("violations", [])[:3]),
+            stderr="Code contains dangerous patterns. Rewrite without: "
+            + ", ".join(v["pattern"] for v in execution_result.get("violations", [])[:3]),
             line=None,
         )
 
@@ -103,17 +173,13 @@ def classify(execution_result: dict[str, Any]) -> Failure:
     exit_code = int(execution_result.get("exit_code", -1))
     category = FailureCategory.UNKNOWN
 
-    if exception in _SYNTAX_ERRORS:
+    if stage == "compilation" or exception in _SYNTAX_ERRORS:
         category = FailureCategory.SYNTAX
-    elif exception in _EXTERNAL_ERRORS:
+    elif limit_reason in ("timeout", "output_limit_exceeded") or exception in _EXTERNAL_ERRORS:
         category = FailureCategory.EXTERNAL
-    elif exception in _LOGIC_ERRORS:
-        category = FailureCategory.LOGIC
-    elif exception:
-        # Unknown-but-present error — treat as logic.
+    elif exception in _LOGIC_ERRORS or exception:
         category = FailureCategory.LOGIC
 
-    # No exception parsed but non-zero exit -> treat timeout/no-output as external.
     if category == FailureCategory.UNKNOWN and exit_code in (124, 137):
         category = FailureCategory.EXTERNAL
 
@@ -147,7 +213,7 @@ class RetryRouter:
         backoff_base_seconds: float = 1.0,
         backoff_max_seconds: float = 30.0,
         backoff_jitter: float = 0.3,
-        rng: Optional[random.Random] = None,
+        rng: random.Random | None = None,
     ) -> None:
         self._backoff_base = backoff_base_seconds
         self._backoff_max = backoff_max_seconds
@@ -166,7 +232,7 @@ class RetryRouter:
         self,
         subtask_id: str,
         failure: Failure,
-        historical_rate: Optional[float] = None,
+        historical_rate: float | None = None,
     ) -> StrategyResult:
         self._attempts[subtask_id] = self._attempts.get(subtask_id, 0) + 1
         attempt_index = self._attempts[subtask_id]
@@ -194,6 +260,13 @@ class RetryRouter:
 
     @staticmethod
     def _build_guidance(strategy: Strategy, f: Failure, attempt: int) -> str:
+        if strategy == Strategy.ABORT:
+            return (
+                f"Setup or environment prerequisite failed ({f.exception}); "
+                f"stopping retries: {f.stderr[:400]}"
+            )
+        if f.exception == "InvalidModelOutput":
+            return f"Previous response was unparseable: {f.stderr[:300]}"
         if f.exception == "CompileError":
             loc = f"at line {f.line}" if f.line else "in code"
             return (
