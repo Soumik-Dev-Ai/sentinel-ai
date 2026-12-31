@@ -1,27 +1,21 @@
 repos:
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.5.0
-    hooks:
-      - id: ruff
-        args: [--fix]
-      - id: ruff-format
   - repo: local
     hooks:
-      - id: mypy-strict
-        name: mypy --strict src
-        entry: mypy
-        args: [--strict, src]
-        language: python
+      - id: ruff-check
+        name: V2 Ruff lint
+        entry: uv run --project v2 --extra dev python -m ruff check v2/backend
+        language: system
         pass_filenames: false
-        types: [python]
-        stages: [pre-commit]
-        additional_dependencies: [mypy>=1.10]
-      - id: pytest-gate
-        name: pytest smoke check
-        entry: pytest
-        args: [-q, --ignore=tests/e2e]
-        language: python
+        files: ^v2/backend/
+      - id: mypy-check
+        name: V2 strict mypy
+        entry: uv run --project v2 --extra dev python -m mypy --config-file v2/pyproject.toml v2/backend
+        language: system
         pass_filenames: false
-        types: [python]
-        stages: [pre-commit]
-        additional_dependencies: [pytest>=8.2]
+        files: ^v2/backend/
+      - id: offline-tests
+        name: V2 offline tests
+        entry: uv run --project v2 --extra dev --extra execution python -m pytest -c v2/pyproject.toml v2/backend/tests/unit v2/backend/tests/integration
+        language: system
+        pass_filenames: false
+        files: ^v2/

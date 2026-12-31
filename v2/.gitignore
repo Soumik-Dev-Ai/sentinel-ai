@@ -1,8 +1,14 @@
 # secrets
 .env
+.env.*
+!.env.example
 
-# eval artifacts
+# eval and runtime artifacts
 eval/reports/
+reports/
+*.db
+*.sqlite
+*.sqlite3
 
 # python
 __pycache__/
@@ -33,6 +39,7 @@ htmlcov/
 Thumbs.db
 .vercel
 .env*
+!.env.example
 project_analysis.md
 
 # temporary scratch scripts
@@ -47,3 +54,11 @@ test_complex.py
 frontend/*.pid
 frontend/patch.py
 frontend/phase7_smoke.cjs
+
+.phase00-clean/
+phase00-tests.txt
+coverage.json
+
+# Versioned application contract is source, not a scratch runner.
+!backend/run_contracts.py
+phase01-*.txt

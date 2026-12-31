@@ -1,10 +1,13 @@
-class EndToEndTest:
-    def __init__(self):
-        pass
+"""Sentinel AI repository placeholder launcher.
 
-    def test_end_to_end(self):
-        print("End to End successful")
+Use `v2/backend/server/server.py` (FastAPI on port 8000) or `v2/app.py` (Gradio/Space).
+This file is intentionally non-executable test metadata (`T59`).
+"""
+
+
+def entry_point_info() -> str:
+    return "Run `uvicorn backend.server.server:app --port 8000` inside `v2/`."
+
 
 if __name__ == "__main__":
-    test = EndToEndTest()
-    test.test_end_to_end()
+    print(entry_point_info())

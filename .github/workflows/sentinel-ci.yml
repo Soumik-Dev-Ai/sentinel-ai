@@ -1,0 +1,89 @@
+name: V2 checks
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: v2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.19"
+      - run: uv sync --locked --all-extras --python 3.12
+      - run: uv run python backend/scripts/check_lint_budget.py
+      - run: uv run ruff check backend
+      - run: uv run mypy backend
+      - run: uv run pytest backend/tests --ignore=backend/tests/e2e/test_real_providers.py --cov=backend --cov-report=xml --cov-report=json --junitxml=tests.xml
+      - run: HEVA_E2E=1 uv run pytest backend/tests/e2e/test_e2e_runner.py -v --no-cov
+      - name: Measure offline test time on the reference runner
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          uv run python - <<'PY'
+          import json, statistics, subprocess, sys, time
+          from pathlib import Path
+          samples = []
+          for index in range(6):
+              start = time.monotonic()
+              subprocess.run([sys.executable, "-m", "pytest", "backend/tests",
+                              "--ignore=backend/tests/e2e/test_real_providers.py",
+                              "--no-cov"], check=True)
+              samples.append(time.monotonic() - start)
+          runs = samples[1:]
+          report = dict(warmup=samples[0], trials=runs, median=statistics.median(runs),
+                        spread=max(runs)-min(runs))
+          Path("timing.json").write_text(json.dumps(report, indent=2))
+          print(report)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backend-evidence
+          path: |
+            v2/tests.xml
+            v2/timing.json
+            v2/coverage.*
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: v2/frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: v2/frontend/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run --no-project --with playwright python -m playwright install --with-deps chromium
+      - name: Verify browser lifecycle and performance
+        env:
+          SENTINEL_BROWSER: chromium
+        run: |
+          npm run dev -- --host 127.0.0.1 --port 5175 --strictPort &
+          server=$!
+          trap 'kill "$server"' EXIT
+          curl --retry 12 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:5175/ >/dev/null
+          uv run --no-project --with playwright python tests/test_run_lifecycle.py
+          uv run --no-project --with playwright python tests/test_phase09_ui.py
+  images:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: v2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked --all-extras --python 3.12
+      - run: docker build -t sentinel-worker:latest -f Dockerfile.worker .
+      - run: uv run python -m backend.scripts.check_worker_image
+      - run: docker build -t sentinel-api:ci .
+      - name: Check API startup
+        run: |
+          docker run -d --name smoke -p 127.0.0.1:7860:7860 sentinel-api:ci
+          trap 'docker logs smoke; docker rm -f smoke' EXIT
+          curl --retry 20 --retry-connrefused --retry-delay 2 -fsS http://127.0.0.1:7860/health

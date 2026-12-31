@@ -19,8 +19,13 @@ if str(CWD) not in sys.path:
 
 from backend.ai_agent.runner import AgentRunner  # noqa: E402
 from backend.ai_agent.working_memory import Goal  # noqa: E402
+from backend.execution.worker import ExecutionService  # noqa: E402
 from backend.llm.router import LLMRouter  # noqa: E402
+from backend.tools.code_exec import RunPythonTool  # noqa: E402
 from backend.tools.file_io import ReadFileTool, WriteFileTool  # noqa: E402
+from backend.tools.polyglot_sandbox import PolyglotSandboxTool  # noqa: E402
+from backend.tools.spec_check import SpecCheckTool  # noqa: E402
+from backend.tools.test_run import RunTestsTool  # noqa: E402
 
 
 def collect_generated_code(workspace: Path) -> dict[str, str]:
@@ -86,9 +91,17 @@ def run_agent(
         workspace.mkdir(parents=True, exist_ok=True)
         _log(terminal_logs, f"Workspace: {workspace}")
 
+        exec_service = ExecutionService()
         read_tool = ReadFileTool(workspace)
         write_tool = WriteFileTool(workspace)
-        tools = [read_tool, write_tool]
+        tools = [
+            read_tool,
+            write_tool,
+            RunPythonTool(workspace, execution_service=exec_service),
+            RunTestsTool(workspace, execution_service=exec_service),
+            PolyglotSandboxTool(workspace, execution_service=exec_service),
+            SpecCheckTool(workspace, execution_service=exec_service),
+        ]
 
         if input_text:
             input_path = workspace / "input.txt"

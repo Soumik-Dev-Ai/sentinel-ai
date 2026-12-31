@@ -1,0 +1,49 @@
+name: Sentinel V2 hosted acceptance
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: One approved hosted stage
+        type: choice
+        required: true
+        default: preflight
+        options: [preflight, browser, reference, reads, soak, live, mixed, eval-cancel, baseline]
+permissions:
+  contents: read
+concurrency:
+  group: sentinel-v2-hosted
+  cancel-in-progress: false
+jobs:
+  acceptance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    environment: sentinel-hosted
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: v2/scripts
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install playwright==1.56.0 httpx==0.28.1
+      - if: inputs.stage == 'browser'
+        run: python -m playwright install --with-deps chromium firefox webkit
+      - if: inputs.stage == 'live' || inputs.stage == 'mixed'
+        run: python -m playwright install --with-deps chromium
+      - name: Check approved deployed revision and run one stage
+        env:
+          STAGE: ${{ inputs.stage }}
+          APPROVED_SHA: ${{ secrets.SENTINEL_APPROVED_SHA }}
+          TOKEN_A: ${{ secrets.SENTINEL_TEST_TOKEN_A }}
+          TOKEN_B: ${{ secrets.SENTINEL_TEST_TOKEN_B }}
+          PAID_APPROVAL: ${{ secrets.SENTINEL_PAID_APPROVAL }}
+          HARD_LIMIT_USD: ${{ secrets.SENTINEL_HARD_LIMIT_USD }}
+        run: python v2/scripts/hosted_release.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hosted-${{ inputs.stage }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: hosted-result.json
+          if-no-files-found: error
+          retention-days: 7

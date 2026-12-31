@@ -5,6 +5,9 @@ __pycache__/
 *.pid
 *.log
 *.err
+*.db
+*.sqlite
+*.sqlite3
 
 # Virtual environments
 .venv/
@@ -15,6 +18,11 @@ ENV/
 /test_*.py
 /debug_*.py
 /request-seq.*
+/reports/
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+.coverage
 
 # IDE & OS
 .vscode/
@@ -22,5 +30,7 @@ ENV/
 .DS_Store
 Thumbs.db
 .vercel
-.env*
+.env
+.env.*
+!.env.example
 project_analysis.md
