@@ -32,6 +32,8 @@ def run_sentinel_agent(
     max_retries: int = 3,
 ) -> tuple[str, str, str, str, str, str]:
     """Execute the multi-agent pipeline and return structured results for Gradio."""
+    if os.getenv("SENTINEL_SHARED_DEPLOYMENT") == "1":
+        raise gr.Error("Use the authenticated Sentinel web application for shared runs.")
     if not goal or not goal.strip():
         return (
             "Please provide a goal.",
@@ -53,8 +55,10 @@ def run_sentinel_agent(
 
     bus = EventBus()
 
-    def on_event(ev_type: str, data: dict[str, Any]) -> None:
+    def on_event(ev: Any) -> None:
         nonlocal generated_code, critic_report, exec_report
+        ev_type = getattr(ev, "type", "")
+        data = getattr(ev, "payload", {}) or {}
         ts = time.strftime("%H:%M:%S")
         if ev_type == "terminal_line":
             terminal_logs.append(f"[{ts}] {data.get('text', '')}")
@@ -89,31 +93,44 @@ def run_sentinel_agent(
                 f"```text\n--- STDOUT ---\n{stdout}\n\n--- STDERR ---\n{stderr}\n```"
             )
 
-    bus.subscribe("*", on_event)
+    bus.subscribe(on_event)
 
     router = LLMRouter()
+    from backend.execution.worker import ExecutionService
+    from backend.verification.spec import compile_acceptance_spec
+
+    spec = compile_acceptance_spec(acceptance)
     pipe = MultiAgentPipeline(
         router=router,
         bus=bus,
         escalation=EscalationManager(timeout_seconds=25),
+        execution_service=ExecutionService(),
+        execution_policy=config.default_execution_policy(),
         config={"max_retries_per_subtask": max_retries, "budget": 1000},
     )
 
     t0 = time.time()
     terminal_logs.append(f"[{time.strftime('%H:%M:%S')}] Sentinel AI 2.0 Pipeline Initialized.")
     terminal_logs.append(f"[{time.strftime('%H:%M:%S')}] Goal: {goal}")
+    terminal_logs.append(
+        f"[{time.strftime('%H:%M:%S')}] Acceptance digest: {spec.spec_digest[:12]}"
+    )
 
-    result = pipe.run(goal=goal, acceptance=acceptance, workspace=workspace)
-    elapsed = time.time() - t0
+    try:
+        result = pipe.run(goal=goal, acceptance=spec, workspace=workspace)
+        elapsed = time.time() - t0
 
-    if not generated_code:
-        for fp in workspace.rglob("*"):
-            if fp.is_file() and fp.suffix in (".py", ".c", ".cpp", ".rs", ".go", ".js"):
-                try:
-                    generated_code = fp.read_text(encoding="utf-8", errors="replace")
-                    break
-                except Exception:
-                    pass
+        if not generated_code:
+            for fp in workspace.rglob("*"):
+                if fp.is_file() and fp.suffix in (".py", ".c", ".cpp", ".rs", ".go", ".js"):
+                    try:
+                        generated_code = fp.read_text(encoding="utf-8", errors="replace")
+                        break
+                    except Exception:
+                        pass
+    finally:
+        import shutil
+        shutil.rmtree(workspace, ignore_errors=True)
 
     tot_summary = (
         f"### Tree-of-Thought Strategy\n"
@@ -122,9 +139,11 @@ def run_sentinel_agent(
         + "\n".join(tot_plan_lines[-12:] if tot_plan_lines else ["Direct execution strategy formulated."])
     )
 
+    verif = result.get("verification", "unverified")
     telemetry = (
         f"⏱️ **Elapsed:** {elapsed:.2f}s | "
-        f"✅ **Success:** {result.get('success')} | "
+        f"✅ **Status:** `{result.get('status', 'failed')}` | "
+        f"🛡️ **Verification:** `{verif}` | "
         f"🔄 **Corrections:** {result.get('self_corrections', 0)} | "
         f"⚡ **Steps:** {result.get('steps_taken', 0)}"
     )
