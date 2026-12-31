@@ -48,7 +48,7 @@ _BANNED_IMPORTS: set[str] = {
 
 def scan(source: str) -> list[Violation]:
     """Scan Python source code for safety violations.
-    
+
     Returns an empty list if the code is safe.
     """
     violations: list[Violation] = []
@@ -85,16 +85,15 @@ def scan(source: str) -> list[Violation]:
                         severity="critical",
                         description=f"Banned module: {root}",
                     ))
-        elif isinstance(node, ast.ImportFrom):
-            if node.module:
-                root = node.module.split(".")[0]
-                if root in _BANNED_IMPORTS:
-                    violations.append(Violation(
-                        line=node.lineno,
-                        pattern=f"from {node.module} import ...",
-                        severity="critical",
-                        description=f"Banned module: {root}",
-                    ))
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            root = node.module.split(".")[0]
+            if root in _BANNED_IMPORTS:
+                violations.append(Violation(
+                    line=node.lineno,
+                    pattern=f"from {node.module} import ...",
+                    severity="critical",
+                    description=f"Banned module: {root}",
+                ))
 
         # eval() / exec() on non-literal input
         if isinstance(node, ast.Call):
