@@ -1,35 +1,52 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { TerminalLine, CodeLine } from "../services/agentBridge";
-import {
-  getSimulatedResult,
-  agentResultToDisplay,
-} from "../services/agentBridge";
+import { buildWsRunUrl, socketProtocols } from "../config/transport";
+import type { CodeLine, TerminalLine } from "../services/agentBridge";
 import type {
-  GraphNode,
-  GraphEdgeFE,
-  TelemetryUpdate,
-  NeedsHumanReview,
   CriticVerdict,
-  RetryStrategyEvent,
+  GraphEdgeFE,
+  GraphNode,
   MemoryActivity,
+  NeedsHumanReview,
+  ProvenanceKind,
+  RetryStrategyEvent,
+  TelemetryUpdate,
+  VerificationReportFE,
+  VerificationStatus,
 } from "../types/multiagent";
 
-function getWsUrl(): string {
-  if (typeof window !== "undefined") {
-    const h = window.location.hostname;
-    if (h === "localhost" || h === "127.0.0.1") return "ws://localhost:8000/ws/run";
-    if (import.meta.env.VITE_WS_URL) return import.meta.env.VITE_WS_URL;
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    return `${proto}//${window.location.host}/ws/run`;
-  }
-  return import.meta.env.VITE_WS_URL || "ws://localhost:8000/ws/run";
-}
-
-const WS_URL = getWsUrl();
-
 export type AgentPhase = "idle" | "running" | "done" | "error";
-
 export type RunMode = "multi" | "react";
+
+const MAX_TERMINAL_LINES = 2000;
+const MAX_GRAPH_NODES = 120;
+const MAX_GRAPH_EDGES = 240;
+
+const LANG_BY_EXT: Record<string, string> = {
+  py: "python",
+  js: "javascript",
+  mjs: "javascript",
+  cjs: "javascript",
+  ts: "typescript",
+  tsx: "tsx",
+  jsx: "jsx",
+  c: "c",
+  h: "c",
+  cpp: "cpp",
+  cc: "cpp",
+  cxx: "cpp",
+  hpp: "cpp",
+  rs: "rust",
+  go: "go",
+  sh: "bash",
+  json: "json",
+  md: "markdown",
+  txt: "text",
+};
+
+export function inferLanguageFromPath(filename: string): string {
+  const ext = filename.split(".").pop()?.toLowerCase() || "";
+  return LANG_BY_EXT[ext] || "text";
+}
 
 interface MultiAgentMetrics {
   steps: number;
@@ -45,16 +62,29 @@ interface MultiAgentMetrics {
   memoryEntries: number;
 }
 
-interface AgentState {
-  // legacy visual state
+interface PendingBatch {
+  terminalAppend: TerminalLine[];
+  streamDeltas: { tag: string; lineType: TerminalLine["type"]; text: string }[];
+  graphNodes: any[];
+  graphEdges: GraphEdgeFE[];
+  telemetry: TelemetryUpdate | null;
+  codeStream: string | null;
+}
+
+export interface AgentState {
   terminalLines: TerminalLine[];
+  droppedTerminalCount: number;
   codeLines: CodeLine[];
   phase: AgentPhase;
   finalReport: string;
+  generatedCode: Record<string, string>;
+  outputArtifacts: Record<string, unknown>;
   error: string | null;
   metrics: MultiAgentMetrics;
+  verification: VerificationStatus;
+  provenance: ProvenanceKind;
+  verificationReport: VerificationReportFE | null;
 
-  // new multi-agent state
   graphNodes: GraphNode[];
   graphEdges: GraphEdgeFE[];
   telemetry: TelemetryUpdate | null;
@@ -63,11 +93,9 @@ interface AgentState {
   memoryActivity: MemoryActivity[];
   pendingReview: NeedsHumanReview | null;
 
-  // live code stream
   liveCodeStream: string;
-
-  // control
   triggerRun: () => void;
+  cancelRun: () => void;
   sendEscalationAnswer: (escalation_id: string, answer: string) => void;
   dismissReview: () => void;
   wsRef: React.MutableRefObject<WebSocket | null>;
@@ -88,20 +116,70 @@ const EMPTY_METRICS: MultiAgentMetrics = {
   memoryEntries: 0,
 };
 
+function makeEmptyBatch(): PendingBatch {
+  return {
+    terminalAppend: [],
+    streamDeltas: [],
+    graphNodes: [],
+    graphEdges: [],
+    telemetry: null,
+    codeStream: null,
+  };
+}
+
+function appendImmutableTerminal(
+  prev: TerminalLine[],
+  deltas: { tag: string; lineType: TerminalLine["type"]; text: string }[],
+  direct: TerminalLine[]
+): { next: TerminalLine[]; dropped: number } {
+  let next = prev.slice();
+  for (const d of deltas) {
+    if (d.tag === "__THOUGHT__") {
+      const last = next[next.length - 1];
+      if (last && last.type === "info" && last.text.includes("Initializing AI reasoning step")) {
+        next[next.length - 1] = { ...last, type: "step", text: last.text + "\n" + d.text };
+      } else if (last && last.type === "step") {
+        next[next.length - 1] = { ...last, text: last.text + d.text };
+      } else {
+        next.push({ text: "Thinking: " + d.text, type: "step", delay: 0 });
+      }
+      continue;
+    }
+    const last = next[next.length - 1];
+    if (last && last.type === d.lineType && last.text.startsWith(d.tag)) {
+      next[next.length - 1] = { ...last, text: last.text + d.text };
+    } else {
+      next.push({ text: `${d.tag} ${d.text}`, type: d.lineType, delay: 0 });
+    }
+  }
+  if (direct.length > 0) next = next.concat(direct);
+  if (next.length > MAX_TERMINAL_LINES) {
+    const excess = next.length - MAX_TERMINAL_LINES;
+    return { next: next.slice(excess), dropped: excess };
+  }
+  return { next, dropped: 0 };
+}
+
 export function useAgentSocket(
   goal: string,
   inputText = "",
-  mode: RunMode = "multi"
+  mode: RunMode = "multi",
+  acceptance: string[] = []
 ): AgentState {
   const [runId, setRunId] = useState(0);
   const [terminalLines, setTerminalLines] = useState<TerminalLine[]>([]);
+  const [droppedTerminalCount, setDroppedTerminalCount] = useState(0);
   const [codeLines, setCodeLines] = useState<CodeLine[]>([]);
   const [phase, setPhase] = useState<AgentPhase>("idle");
   const [finalReport, setFinalReport] = useState("");
+  const [generatedCode, setGeneratedCode] = useState<Record<string, string>>({});
+  const [outputArtifacts, setOutputArtifacts] = useState<Record<string, unknown>>({});
   const [error, setError] = useState<string | null>(null);
   const [metrics, setMetrics] = useState<MultiAgentMetrics>(EMPTY_METRICS);
+  const [verification, setVerification] = useState<VerificationStatus>("unverified");
+  const [provenance, setProvenance] = useState<ProvenanceKind>("live");
+  const [verificationReport, setVerificationReport] = useState<VerificationReportFE | null>(null);
 
-  // multi-agent state
   const [graphNodes, setGraphNodes] = useState<GraphNode[]>([]);
   const [graphEdges, setGraphEdges] = useState<GraphEdgeFE[]>([]);
   const [telemetry, setTelemetry] = useState<TelemetryUpdate | null>(null);
@@ -112,19 +190,476 @@ export function useAgentSocket(
   const [startedAt, setStartedAt] = useState<number | null>(null);
   const [liveCodeStream, setLiveCodeStream] = useState<string>("");
 
-  const thoughtBuffer = useRef("");
   const actionBuffer = useRef("");
   const streamCodeBuffer = useRef("");
-  const simTimers = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const streamCall = useRef("");
   const wsRef = useRef<WebSocket | null>(null);
+  const activeSocketSeqRef = useRef(0);
+  const batchRef = useRef<PendingBatch>(makeEmptyBatch());
+  const flushTimerRef = useRef<number | null>(null);
+
+  const cancelScheduledFlush = useCallback(() => {
+    if (flushTimerRef.current !== null) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(flushTimerRef.current);
+      } else {
+        clearTimeout(flushTimerRef.current);
+      }
+      flushTimerRef.current = null;
+    }
+  }, []);
+
+  const flushBatch = useCallback(() => {
+    flushTimerRef.current = null;
+    const b = batchRef.current;
+    if (
+      b.terminalAppend.length === 0 &&
+      b.streamDeltas.length === 0 &&
+      b.graphNodes.length === 0 &&
+      b.graphEdges.length === 0 &&
+      b.telemetry === null &&
+      b.codeStream === null
+    ) {
+      return;
+    }
+    batchRef.current = makeEmptyBatch();
+
+    if (b.streamDeltas.length > 0 || b.terminalAppend.length > 0) {
+      let droppedNow = 0;
+      setTerminalLines((prev) => {
+        const res = appendImmutableTerminal(prev, b.streamDeltas, b.terminalAppend);
+        droppedNow = res.dropped;
+        return res.next;
+      });
+      if (droppedNow > 0) {
+        setDroppedTerminalCount((c) => c + droppedNow);
+      }
+    }
+
+    if (b.graphNodes.length > 0) {
+      setGraphNodes((prev) => {
+        const next = prev.slice();
+        for (const msg of b.graphNodes) {
+          const idx = next.findIndex((n) => n.id === msg.id);
+          if (idx === -1) {
+            next.push({
+              id: msg.id,
+              label: msg.label ?? msg.id,
+              agent: msg.agent ?? "agent",
+              status: (msg.status as GraphNode["status"]) ?? "active",
+              parent: msg.parent,
+              meta: msg.meta,
+              ts: msg.ts,
+            });
+          } else {
+            const cur = next[idx];
+            next[idx] = {
+              ...cur,
+              ...msg,
+              label: msg.label ?? cur.label,
+              agent: msg.agent ?? cur.agent,
+              status: (msg.status as GraphNode["status"]) ?? cur.status,
+              meta: msg.meta ?? cur.meta,
+            };
+          }
+        }
+        return next.length > MAX_GRAPH_NODES ? next.slice(next.length - MAX_GRAPH_NODES) : next;
+      });
+    }
+
+    if (b.graphEdges.length > 0) {
+      setGraphEdges((prev) => {
+        const seen = new Set(prev.map((e) => e.id));
+        const next = prev.slice();
+        for (const e of b.graphEdges) {
+          if (!seen.has(e.id)) {
+            seen.add(e.id);
+            next.push(e);
+          }
+        }
+        return next.length > MAX_GRAPH_EDGES ? next.slice(next.length - MAX_GRAPH_EDGES) : next;
+      });
+    }
+
+    if (b.telemetry !== null) {
+      const tt = b.telemetry;
+      setTelemetry(tt);
+      setMetrics((m) => ({
+        ...m,
+        tokensTotal: tt.total_tokens,
+        costTotalUsd: tt.total_cost_usd,
+        calls: tt.calls,
+        budgetRemainingUsd: tt.budget_remaining_usd,
+      }));
+    }
+
+    if (b.codeStream !== null) {
+      setLiveCodeStream(b.codeStream);
+    }
+  }, []);
+
+  const scheduleFlush = useCallback(() => {
+    if (flushTimerRef.current !== null) return;
+    if (typeof requestAnimationFrame === "function") {
+      flushTimerRef.current = requestAnimationFrame(() => flushBatch());
+    } else {
+      flushTimerRef.current = window.setTimeout(() => flushBatch(), 16);
+    }
+  }, [flushBatch]);
+
+  const handleMessage = useCallback(
+    (msg: any) => {
+      const type = msg.type as string;
+      const b = batchRef.current;
+
+      switch (type) {
+        case "terminal_line":
+          b.terminalAppend.push({
+            text: msg.text ?? "",
+            type: (msg.line_type as TerminalLine["type"]) || "info",
+            delay: 0,
+          });
+          scheduleFlush();
+          break;
+
+        case "stream_thought":
+          b.streamDeltas.push({
+            tag: "__THOUGHT__",
+            lineType: "step",
+            text: msg.token || "",
+          });
+          scheduleFlush();
+          break;
+
+        case "agent_stream": {
+          const token = msg.token || "";
+          const kind = msg.kind || "thought";
+          const call = String(msg.call_id || "");
+          if (call && call !== streamCall.current) {
+            streamCodeBuffer.current = "";
+            streamCall.current = call;
+            b.codeStream = "";
+          }
+          const lineType: TerminalLine["type"] = kind === "action" ? "action" : "step";
+          b.streamDeltas.push({
+            tag: `[${msg.agent || "agent"}] (${kind})${call ? " " + call : ""}`,
+            lineType,
+            text: token,
+          });
+          if (kind === "action") {
+            streamCodeBuffer.current += token;
+            if (streamCodeBuffer.current.length > 64_000) {
+              streamCodeBuffer.current = streamCodeBuffer.current.slice(-32_000);
+            }
+            if (streamCodeBuffer.current.includes("```")) {
+              const codeMatch = streamCodeBuffer.current.match(/```python\n([\s\S]*?)```/);
+              if (codeMatch) b.codeStream = codeMatch[1];
+            }
+          }
+          scheduleFlush();
+          break;
+        }
+
+        case "stream_action": {
+          actionBuffer.current += msg.token || "";
+          if (actionBuffer.current.length > 64_000) {
+            actionBuffer.current = actionBuffer.current.slice(-32_000);
+          }
+          const match = actionBuffer.current.match(/"content"\s*:\s*"(.*)/s);
+          if (match) {
+            const raw = match[1]
+              .replace(/\\n/g, "\n")
+              .replace(/\\"/g, '"')
+              .replace(/\\\\/g, "\\");
+            b.codeStream = raw;
+            scheduleFlush();
+          }
+          break;
+        }
+
+        case "code_update":
+        case "code_written": {
+          flushBatch();
+          if (type === "code_written") setError(null);
+          actionBuffer.current = "";
+          streamCodeBuffer.current = "";
+          const path = msg.path || "unknown";
+          const content: string = msg.content || "";
+          setCodeLines([
+            { text: `# ${path}`, type: "comment", delay: 0 },
+            ...content.split("\n").map((line: string) => ({
+              text: line,
+              type: (line.trim().startsWith("#") ? "comment" : "code") as CodeLine["type"],
+              delay: 0,
+            })),
+            { text: "", type: "blank" as const, delay: 0 },
+          ]);
+          setLiveCodeStream("");
+          break;
+        }
+
+        case "agent_started":
+          b.terminalAppend.push({
+            text: `▶ ${msg.agent || "agent"}: ${msg.label || ""}`,
+            type: "step",
+            delay: 0,
+          });
+          scheduleFlush();
+          break;
+
+        case "agent_finished":
+          b.terminalAppend.push({
+            text: `✓ ${msg.agent || "agent"}: ${msg.status || "ok"}`,
+            type: msg.status === "ok" || msg.status === "success" ? "success" : "error",
+            delay: 0,
+          });
+          scheduleFlush();
+          break;
+
+        case "graph_node":
+          b.graphNodes.push(msg);
+          if (msg.parent) {
+            b.graphEdges.push({
+              id: `${msg.parent}->${msg.id}`,
+              source: msg.parent,
+              target: msg.id,
+              animated: msg.status === "active",
+            });
+          }
+          scheduleFlush();
+          break;
+
+        case "graph_edge":
+          b.graphEdges.push({
+            id: msg.id,
+            source: msg.source,
+            target: msg.target,
+            animated: msg.animated,
+          });
+          scheduleFlush();
+          break;
+
+        case "critic_verdict": {
+          const v: CriticVerdict = {
+            filename: msg.filename,
+            passes: msg.passes,
+            verdict: msg.verdict,
+            scores: msg.scores,
+            issues: msg.issues || [],
+            fix_suggestions: msg.fix_suggestions || [],
+          };
+          setCriticVerdicts((prev) => [...prev, v]);
+          b.terminalAppend.push({
+            text: `[CRITIC] ${v.verdict} — score: ${v.scores?.total ?? 0}/100`,
+            type: v.passes ? "success" : "error",
+            delay: 0,
+          });
+          scheduleFlush();
+          break;
+        }
+
+        case "code_executed": {
+          if (msg.ok) {
+            b.terminalAppend.push({
+              text: `[EXEC ✓] ${msg.filename} exit=${msg.exit_code}`,
+              type: "success",
+              delay: 0,
+            });
+          } else {
+            b.terminalAppend.push({
+              text: `[EXEC ✗] ${msg.filename}: ${msg.error_type || "failure"}\n${(
+                msg.details || JSON.stringify(msg.parsed_traceback || {})
+              ).slice(0, 400)}`,
+              type: "error",
+              delay: 0,
+            });
+          }
+          if (msg.stdout) {
+            b.terminalAppend.push({
+              text: `[stdout]\n${String(msg.stdout).slice(0, 600)}`,
+              type: "success",
+              delay: 0,
+            });
+          }
+          if (msg.stderr) {
+            b.terminalAppend.push({
+              text: `[stderr]\n${String(msg.stderr).slice(0, 600)}`,
+              type: "error",
+              delay: 0,
+            });
+          }
+          scheduleFlush();
+          break;
+        }
+
+        case "retry_strategy": {
+          const r: RetryStrategyEvent = {
+            subtask_id: msg.subtask_id,
+            category: msg.category,
+            exception: msg.exception,
+            strategy: msg.strategy,
+            attempt: msg.attempt,
+            wait_seconds: msg.wait_seconds,
+            guidance: msg.guidance,
+          };
+          setRetryStrategies((prev) => [...prev, r]);
+          b.terminalAppend.push({
+            text: `[RETRY] ${r.subtask_id} — ${r.strategy} (attempt ${r.attempt}, ${r.category})\nguidance: ${r.guidance.slice(0, 240)}`,
+            type: "recovery",
+            delay: 0,
+          });
+          scheduleFlush();
+          break;
+        }
+
+        case "memory_recall":
+          setMemoryActivity((prev) => [...prev, { kind: "solved", query: msg.query, n: msg.n }]);
+          b.terminalAppend.push({
+            text: `[MEMORY] RAG recall (${msg.n} entries): ${(msg.query || "").slice(0, 80)}`,
+            type: "success",
+            delay: 0,
+          });
+          scheduleFlush();
+          break;
+
+        case "memory_stored":
+          setMemoryActivity((prev) => [
+            ...prev,
+            { kind: msg.kind, subtask_id: msg.subtask_id, filename: msg.filename },
+          ]);
+          break;
+
+        case "needs_human_review":
+          flushBatch();
+          setPendingReview({
+            escalation_id: msg.escalation_id,
+            subtask_id: msg.subtask_id,
+            question: msg.question,
+            confidence: msg.confidence,
+            context_summary: msg.context_summary || {},
+            timeout_seconds: msg.timeout_seconds,
+          });
+          break;
+
+        case "resume_from_human":
+          setPendingReview(null);
+          b.terminalAppend.push({
+            text: `[HUMAN ✉] ${msg.subtask_id}: ${msg.answer}`,
+            type: "success",
+            delay: 0,
+          });
+          scheduleFlush();
+          break;
+
+        case "telemetry_update":
+          b.telemetry = {
+            total_input_tokens: msg.total_input_tokens || 0,
+            total_output_tokens: msg.total_output_tokens || 0,
+            total_tokens: msg.total_tokens || 0,
+            total_cost_usd: msg.total_cost_usd || 0,
+            per_agent: msg.per_agent || {},
+            budget_remaining_tokens: msg.budget_remaining_tokens ?? null,
+            budget_remaining_usd: msg.budget_remaining_usd ?? null,
+            budget_exhausted: !!msg.budget_exhausted,
+            budget_reason: msg.budget_reason || "",
+            calls: msg.calls || 0,
+          };
+          scheduleFlush();
+          break;
+
+        case "step_recorded":
+        case "correction_applied":
+          b.terminalAppend.push({
+            text: `[${type}] step recorded`,
+            type: "recovery",
+            delay: 0,
+          });
+          scheduleFlush();
+          break;
+
+        case "completed": {
+          // Always flush pending stream fragments synchronously before sealing report!
+          flushBatch();
+          const r = msg.result || {};
+          const genCode: Record<string, string> =
+            r.generated_code && typeof r.generated_code === "object" ? r.generated_code : {};
+          const outArts: Record<string, unknown> =
+            r.output_artifacts && typeof r.output_artifacts === "object" ? r.output_artifacts : {};
+
+          setGeneratedCode(genCode);
+          setOutputArtifacts(outArts);
+          setMetrics((m) => ({
+            ...m,
+            steps: r.steps_taken ?? m.steps,
+            selfCorrections: r.self_corrections ?? m.selfCorrections,
+            providerSwitches: r.metrics?.provider_switches ?? m.providerSwitches,
+            subtasksResolved: (r.subtasks || []).filter((s: any) => s.resolved).length ?? 0,
+            subtasksTotal: (r.subtasks || []).length ?? 0,
+            elapsedSeconds: r.metrics?.elapsed_seconds ?? 0,
+            memoryEntries: r.metrics?.memory_entries ?? 0,
+            tokensTotal: r.metrics?.tokens_total ?? m.tokensTotal,
+            costTotalUsd: r.metrics?.cost_total_usd ?? m.costTotalUsd,
+            calls: r.metrics?.calls ?? m.calls,
+            budgetRemainingUsd: r.metrics?.budget_remaining_usd ?? m.budgetRemainingUsd,
+          }));
+
+          const vStatus: VerificationStatus = r.verification || "unverified";
+          const pKind: ProvenanceKind =
+            r.provenance || (r.schema_version === 1 ? "live" : "legacy");
+          const vReport: VerificationReportFE | null = r.verification_report || null;
+          setVerification(vStatus);
+          setProvenance(pKind);
+          setVerificationReport(vReport);
+
+          // Store report summary cleanly without duplicating generated_code blocks (T52).
+          let finalOut: string =
+            r.final_output && typeof r.final_output === "string" ? r.final_output : "Run complete.";
+          finalOut += `\n\nVerification: ${vStatus} | Provenance: ${pKind}`;
+          if (vReport?.checks?.length) {
+            const failed = vReport.checks.filter((c) => c.status === "failed");
+            if (failed.length > 0) {
+              finalOut +=
+                "\nFailed Assertions:\n" +
+                failed
+                  .map((c) => `- ${c.name}: expected ${c.expected}, observed ${c.observed} (${c.reason})`)
+                  .join("\n");
+            }
+          }
+          setFinalReport(finalOut);
+
+          const ok = r.status === "succeeded" || (!r.status && r.success === true);
+          setPhase(ok ? "done" : "error");
+          setError(ok ? null : r.reason || r.status || "Run failed");
+          setPendingReview(null);
+          setStartedAt(null);
+          break;
+        }
+
+        case "error":
+          flushBatch();
+          setError(msg.message || "Unknown error");
+          setPhase("error");
+          setStartedAt(null);
+          break;
+      }
+    },
+    [flushBatch, scheduleFlush]
+  );
 
   useEffect(() => {
     if (!goal) return;
 
+    const mySeq = ++activeSocketSeqRef.current;
+    cancelScheduledFlush();
+    batchRef.current = makeEmptyBatch();
+
     setTerminalLines([]);
+    setDroppedTerminalCount(0);
     setCodeLines([]);
     setPhase("running");
     setFinalReport("");
+    setGeneratedCode({});
+    setOutputArtifacts({});
     setError(null);
     setMetrics(EMPTY_METRICS);
     setGraphNodes([]);
@@ -136,77 +671,50 @@ export function useAgentSocket(
     setPendingReview(null);
     setStartedAt(Date.now());
     setLiveCodeStream("");
-    thoughtBuffer.current = "";
+    setVerification("unverified");
+    setProvenance("live");
+    setVerificationReport(null);
     actionBuffer.current = "";
     streamCodeBuffer.current = "";
 
     let cancelled = false;
+    let completed = false;
     let ws: WebSocket | null = null;
 
-    const startSim = () => {
-      const result = getSimulatedResult(goal);
-      const { terminalLines: t, codeLines: c, finalOutput } =
-        agentResultToDisplay(result);
-
-      const timers: ReturnType<typeof setTimeout>[] = [];
-      t.forEach((line) => {
-        const t2 = setTimeout(() => {
-          if (!cancelled) setTerminalLines((p) => [...p, line]);
-        }, line.delay);
-        timers.push(t2);
-      });
-      c.forEach((line) => {
-        const t2 = setTimeout(() => {
-          if (!cancelled) setCodeLines((p) => [...p, line]);
-        }, line.delay);
-        timers.push(t2);
-      });
-      const lastDelay = Math.max(
-        0,
-        ...t.map((l) => l.delay),
-        ...c.map((l) => l.delay)
-      );
-      timers.push(
-        setTimeout(() => {
-          if (!cancelled) {
-            setPhase("done");
-            setFinalReport(finalOutput);
-            setMetrics((m) => ({
-              ...m,
-              steps: result.steps_taken,
-              selfCorrections: result.self_corrections,
-              providerSwitches: result.metrics.provider_switches,
-            }));
-          }
-        }, lastDelay + 1500)
-      );
-      simTimers.current = timers;
+    const connectionFailed = () => {
+      if (cancelled || completed || mySeq !== activeSocketSeqRef.current) return;
+      completed = true;
+      flushBatch();
+      setError("Connection lost. The run did not complete. Retry explicitly.");
+      setPhase("error");
+      setStartedAt(null);
     };
 
     try {
-      ws = new WebSocket(WS_URL);
+      ws = new WebSocket(buildWsRunUrl(), socketProtocols());
       wsRef.current = ws;
 
       ws.onopen = () => {
-        if (cancelled) {
+        if (cancelled || mySeq !== activeSocketSeqRef.current) {
           ws?.close();
           return;
         }
-        // Use the structured "start" message so the backend selects multi mode.
         ws?.send(
           JSON.stringify({
             type: "start",
             goal,
             input: inputText,
             mode,
+            acceptance,
           })
         );
       };
 
       ws.onmessage = (event) => {
-        if (cancelled) return;
+        if (cancelled || completed || mySeq !== activeSocketSeqRef.current) return;
         try {
           const msg = JSON.parse(event.data);
+          if (msg.type === "completed") completed = true;
           handleMessage(msg);
         } catch {
           // ignore malformed messages
@@ -214,515 +722,67 @@ export function useAgentSocket(
       };
 
       ws.onerror = () => {
-        if (cancelled) return;
+        if (cancelled || mySeq !== activeSocketSeqRef.current) return;
         ws?.close();
-        startSim();
+        connectionFailed();
       };
 
-      ws.onclose = () => {
-        if (!cancelled && phase === "running" && terminalLines.length === 0) {
-          startSim();
-        }
-      };
+      ws.onclose = connectionFailed;
     } catch {
-      if (!cancelled) startSim();
+      if (!cancelled && mySeq === activeSocketSeqRef.current) connectionFailed();
     }
 
     return () => {
       cancelled = true;
-      simTimers.current.forEach(clearTimeout);
-      simTimers.current = [];
+      cancelScheduledFlush();
+      if (ws?.readyState === WebSocket.OPEN && !completed) {
+        ws.send(JSON.stringify({ type: "cancel" }));
+      }
       ws?.close();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [goal, inputText, runId, mode]);
 
-  /* ----------------------------------------------------------------------------
-     Message handler — supports all legacy & new event types.
-     ---------------------------------------------------------------------------- */
-
-  const handleMessage = useCallback((msg: any) => {
-    const type = msg.type as string;
-
-    switch (type) {
-      /* --- legacy terminal / streaming --- */
-      case "terminal_line": {
-        setTerminalLines((prev) => [
-          ...prev,
-          {
-            text: msg.text ?? "",
-            type: (msg.line_type as TerminalLine["type"]) || "info",
-            delay: 0,
-          },
-        ]);
-        break;
-      }
-      case "stream_thought": {
-        const token = msg.token || "";
-        setTerminalLines((prev) => {
-          if (prev.length === 0) return prev;
-          const newLines = [...prev];
-          const last = newLines[newLines.length - 1];
-          if (
-            last.type === "info" &&
-            last.text.includes("Initializing AI reasoning step")
-          ) {
-            last.text += "\n" + token;
-            last.type = "step";
-          } else if (last.type === "step") {
-            last.text += token;
-          } else {
-            newLines.push({ text: "Thinking: " + token, type: "step", delay: 0 });
-          }
-          return newLines;
-        });
-        break;
-      }
-      case "stream_action": {
-        const token = msg.token || "";
-        actionBuffer.current += token;
-        const match = actionBuffer.current.match(/"content"\s*:\s*"(.*)/s);
-        if (match) {
-          let rawContent = match[1];
-          rawContent = rawContent
-            .replace(/\\n/g, "\n")
-            .replace(/\\"/g, '"')
-            .replace(/\\\\/g, "\\");
-          const lines = rawContent.split("\n").map((line) => ({
-            text: line,
-            type: (line.trim().startsWith("#")
-              ? "comment"
-              : "code") as CodeLine["type"],
-            delay: 0,
-          }));
-          setCodeLines([
-            { text: `# generating code...`, type: "comment", delay: 0 },
-            ...lines,
-          ]);
-        }
-        break;
-      }
-      case "code_update": {
-        actionBuffer.current = "";
-        thoughtBuffer.current = "";
-        streamCodeBuffer.current = "";
-        const path = msg.path || "unknown";
-        const content: string = msg.content || "";
-        setCodeLines([
-          { text: `# ${path}`, type: "comment", delay: 0 },
-          ...content.split("\n").map((line: string) => ({
-            text: line,
-            type: (line.trim().startsWith("#")
-              ? "comment"
-              : "code") as CodeLine["type"],
-            delay: 0,
-          })),
-          { text: "", type: "blank" as const, delay: 0 },
-        ]);
-        setLiveCodeStream("");
-        break;
-      }
-
-      /* --- new multi-agent events --- */
-      case "agent_started": {
-        setTerminalLines((prev) => [
-          ...prev,
-          {
-            text: `▶ ${msg.agent || "agent"}: ${msg.label || ""}`,
-            type: "step",
-            delay: 0,
-          },
-        ]);
-        break;
-      }
-      case "agent_finished": {
-        setTerminalLines((prev) => [
-          ...prev,
-          {
-            text: `✓ ${msg.agent || "agent"}: ${msg.status || "ok"}`,
-            type: msg.status === "ok" || msg.status === "success" ? "success" : "error",
-            delay: 0,
-          },
-        ]);
-        break;
-      }
-      case "agent_stream": {
-        // grouped multi-agent stream token (kind: thought or action)
-        const token = msg.token || "";
-        const kind = msg.kind || "thought";
-        setTerminalLines((prev) => {
-          if (prev.length === 0) {
-            return [
-              {
-                text: `${msg.agent || "agent"} (${kind}): ` + token,
-                type: kind === "action" ? "action" : "step",
-                delay: 0,
-              },
-            ];
-          }
-          const newLines = [...prev];
-          const last = newLines[newLines.length - 1];
-          const tag = `[${msg.agent || "agent"}]`;
-          if (
-            (last.type === "step" || last.type === "action") &&
-            last.text.startsWith(tag)
-          ) {
-            last.text += token;
-          } else {
-            newLines.push({
-              text: `${tag} (${kind}) ${token}`,
-              type: kind === "action" ? "action" : "step",
-              delay: 0,
-            });
-          }
-          return newLines;
-        });
-        // live code feed: accumulate action tokens, extract python code blocks
-        if (kind === "action") {
-          streamCodeBuffer.current += token;
-          const codeMatch = streamCodeBuffer.current.match(/```python\n([\s\S]*?)```/);
-          if (codeMatch) {
-            setLiveCodeStream(codeMatch[1]);
-          }
-        }
-        break;
-      }
-
-      case "graph_node": {
-        const node = (msg as any) as GraphNode & { id: string };
-        setGraphNodes((prev) => {
-          const idx = prev.findIndex((n) => n.id === node.id);
-          if (idx === -1) {
-            const next: GraphNode = {
-              id: node.id,
-              label: node.label ?? node.id,
-              agent: node.agent ?? "agent",
-              status: (node.status as GraphNode["status"]) ?? "active",
-              parent: node.parent,
-              meta: node.meta,
-              ts: msg.ts,
-            };
-            return [...prev, next];
-          }
-          const updated = [...prev];
-          const cur = updated[idx];
-          updated[idx] = {
-            ...cur,
-            ...{
-              ...node,
-              label: node.label ?? cur.label,
-              agent: node.agent ?? cur.agent,
-              status: (node.status as GraphNode["status"]) ?? cur.status,
-              meta: node.meta ?? cur.meta,
-            },
-          };
-          return updated;
-        });
-        // Auto-create edge if a parent is specified.
-        if (msg.parent) {
-          const edgeId = `${msg.parent}->${msg.id}`;
-          setGraphEdges((prev) => {
-            if (prev.some((e) => e.id === edgeId)) return prev;
-            return [
-              ...prev,
-              {
-                id: edgeId,
-                source: msg.parent,
-                target: msg.id,
-                animated: msg.status === "active",
-              },
-            ];
-          });
-        }
-        break;
-      }
-
-      case "graph_edge": {
-        const edge = (msg as any) as GraphEdgeFE & { id: string };
-        setGraphEdges((prev) => {
-          if (prev.some((e) => e.id === edge.id)) return prev;
-          return [
-            ...prev,
-            {
-              id: edge.id,
-              source: edge.source,
-              target: edge.target,
-              animated: edge.animated,
-            },
-          ];
-        });
-        break;
-      }
-
-      case "critic_verdict": {
-        const v: CriticVerdict = {
-          filename: msg.filename,
-          passes: msg.passes,
-          verdict: msg.verdict,
-          scores: msg.scores,
-          issues: msg.issues || [],
-          fix_suggestions: msg.fix_suggestions || [],
-        };
-        setCriticVerdicts((prev) => [...prev, v]);
-        setTerminalLines((prev) => [
-          ...prev,
-          {
-            text: `[CRITIC] ${v.verdict} — score: ${v.scores.total}/100`,
-            type: v.passes ? "success" : "error",
-            delay: 0,
-          },
-        ]);
-        break;
-      }
-
-      case "code_written": {
-        setError(null);
-        const path = msg.path || "unknown";
-        const content: string = msg.content || "";
-        setCodeLines([
-          { text: `# ${path}`, type: "comment", delay: 0 },
-          ...content.split("\n").map((line: string) => ({
-            text: line,
-            type: (line.trim().startsWith("#")
-              ? "comment"
-              : "code") as CodeLine["type"],
-            delay: 0,
-          })),
-          { text: "", type: "blank" as const, delay: 0 },
-        ]);
-        setLiveCodeStream("");
-        streamCodeBuffer.current = "";
-        break;
-      }
-
-      case "code_executed": {
-        if (msg.ok) {
-          setTerminalLines((prev) => [
-            ...prev,
-            {
-              text: `[EXEC ✓] ${msg.filename} exit=${msg.exit_code}`,
-              type: "success",
-              delay: 0,
-            },
-          ]);
-        } else {
-          setTerminalLines((prev) => [
-            ...prev,
-            {
-              text: `[EXEC ✗] ${msg.filename}: ${
-                msg.error_type || "failure"
-              }\n${(msg.details || JSON.stringify(msg.parsed_traceback || {})).slice(0, 400)}`,
-              type: "error",
-              delay: 0,
-            },
-          ]);
-        }
-        if (msg.stdout) {
-          setTerminalLines((prev) => [
-            ...prev,
-            {
-              text: `[stdout]\n${String(msg.stdout).slice(0, 600)}`,
-              type: "success",
-              delay: 0,
-            },
-          ]);
-        }
-        if (msg.stderr) {
-          setTerminalLines((prev) => [
-            ...prev,
-            {
-              text: `[stderr]\n${String(msg.stderr).slice(0, 600)}`,
-              type: "error",
-              delay: 0,
-            },
-          ]);
-        }
-        break;
-      }
-
-      case "retry_strategy": {
-        const r: RetryStrategyEvent = {
-          subtask_id: msg.subtask_id,
-          category: msg.category,
-          exception: msg.exception,
-          strategy: msg.strategy,
-          attempt: msg.attempt,
-          wait_seconds: msg.wait_seconds,
-          guidance: msg.guidance,
-        };
-        setRetryStrategies((prev) => [...prev, r]);
-        setTerminalLines((prev) => [
-          ...prev,
-          {
-            text: `[RETRY] ${r.subtask_id} — ${r.strategy} (attempt ${r.attempt}, ${r.category})"
-                   \nguidance: ${r.guidance.slice(0, 240)}`,
-            type: "recovery",
-            delay: 0,
-          },
-        ]);
-        break;
-      }
-
-      case "memory_recall": {
-        setMemoryActivity((prev) => [
-          ...prev,
-          { kind: "solved", query: msg.query, n: msg.n },
-        ]);
-        setTerminalLines((prev) => [
-          ...prev,
-          {
-            text: `[MEMORY] RAG recall (${msg.n} entries): ${
-              (msg.query || "").slice(0, 80)
-            }`,
-            type: "success",
-            delay: 0,
-          },
-        ]);
-        break;
-      }
-
-      case "memory_stored": {
-        setMemoryActivity((prev) => [
-          ...prev,
-          { kind: msg.kind, subtask_id: msg.subtask_id, filename: msg.filename },
-        ]);
-        break;
-      }
-
-      case "needs_human_review": {
-        setPendingReview({
-          escalation_id: msg.escalation_id,
-          subtask_id: msg.subtask_id,
-          question: msg.question,
-          confidence: msg.confidence,
-          context_summary: msg.context_summary || {},
-          timeout_seconds: msg.timeout_seconds,
-        });
-        break;
-      }
-
-      case "resume_from_human": {
-        setPendingReview(null);
-        setTerminalLines((prev) => [
-          ...prev,
-          {
-            text: `[HUMAN ✉] ${msg.subtask_id}: ${msg.answer}`,
-            type: "success",
-            delay: 0,
-          },
-        ]);
-        break;
-      }
-
-      case "telemetry_update": {
-        const tt: TelemetryUpdate = {
-          total_input_tokens: msg.total_input_tokens || 0,
-          total_output_tokens: msg.total_output_tokens || 0,
-          total_tokens: msg.total_tokens || 0,
-          total_cost_usd: msg.total_cost_usd || 0,
-          per_agent: msg.per_agent || {},
-          budget_remaining_tokens: msg.budget_remaining_tokens ?? null,
-          budget_remaining_usd: msg.budget_remaining_usd ?? null,
-          budget_exhausted: !!msg.budget_exhausted,
-          budget_reason: msg.budget_reason || "",
-          calls: msg.calls || 0,
-        };
-        setTelemetry(tt);
-        setMetrics((m) => ({
-          ...m,
-          tokensTotal: tt.total_tokens,
-          costTotalUsd: tt.total_cost_usd,
-          calls: tt.calls,
-          budgetRemainingUsd: tt.budget_remaining_usd,
-        }));
-        break;
-      }
-
-      case "step_recorded":
-      case "correction_applied": {
-        // legacy compat: emit a generic terminal line summary
-        setTerminalLines((prev) => [
-          ...prev,
-          {
-            text: `[${type}] step recorded`,
-            type: "recovery",
-            delay: 0,
-          },
-        ]);
-        break;
-      }
-
-      case "completed": {
-        const r = msg.result || {};
-        setMetrics((m) => ({
-          ...m,
-          steps: r.steps_taken ?? m.steps,
-          selfCorrections: r.self_corrections ?? m.selfCorrections,
-          providerSwitches: r.metrics?.provider_switches ?? m.providerSwitches,
-          subtasksResolved:
-            (r.subtasks || []).filter((s: any) => s.resolved).length ?? 0,
-          subtasksTotal: (r.subtasks || []).length ?? 0,
-          elapsedSeconds: r.metrics?.elapsed_seconds ?? 0,
-          memoryEntries: r.metrics?.memory_entries ?? 0,
-          tokensTotal: r.metrics?.tokens_total ?? m.tokensTotal,
-          costTotalUsd: r.metrics?.cost_total_usd ?? m.costTotalUsd,
-          calls: r.metrics?.calls ?? m.calls,
-          budgetRemainingUsd:
-            r.metrics?.budget_remaining_usd ?? m.budgetRemainingUsd,
-        }));
-        let finalOut: string =
-          r.final_output && typeof r.final_output === "string"
-            ? r.final_output
-            : "No output";
-        if (r.generated_code && Object.keys(r.generated_code).length > 0) {
-          finalOut += "\n\n### Generated Code:\n";
-          for (const [filename, content] of Object.entries(
-            r.generated_code as Record<string, string>
-          )) {
-            finalOut += `\n#### ${filename}\n\`\`\`python\n${content}\n\`\`\`\n`;
-          }
-        }
-        setFinalReport(finalOut);
-        setPhase("done");
-        if (r.success) {
-          setError(null);
-        }
-        setStartedAt(null);
-        break;
-      }
-
-      case "error": {
-        setError(msg.message || "Unknown error");
-        setPhase("error");
-        setStartedAt(null);
-        break;
-      }
-    }
-  }, []);
-
   const triggerRun = useCallback(() => setRunId((n) => n + 1), []);
 
-  const sendEscalationAnswer = useCallback(
-    (escalation_id: string, answer: string) => {
-      wsRef.current?.send(
-        JSON.stringify({ type: "escalation_answer", escalation_id, answer })
-      );
-      setPendingReview(null);
-    },
-    []
-  );
+  const cancelRun = useCallback(() => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "cancel" }));
+    }
+    flushBatch();
+    setPhase("error");
+    setError("cancelled");
+    setStartedAt(null);
+  }, [flushBatch]);
 
-  const dismissReview = useCallback(() => {
+  const sendEscalationAnswer = useCallback((escalation_id: string, answer: string) => {
+    wsRef.current?.send(JSON.stringify({ type: "escalation_answer", escalation_id, answer }));
     setPendingReview(null);
   }, []);
 
+  const dismissReview = useCallback(() => {
+    if (pendingReview) {
+      wsRef.current?.send(
+        JSON.stringify({ type: "escalation_dismiss", escalation_id: pendingReview.escalation_id })
+      );
+    }
+    setPendingReview(null);
+  }, [pendingReview]);
+
   return {
     terminalLines,
+    droppedTerminalCount,
     codeLines,
     phase,
     finalReport,
+    generatedCode,
+    outputArtifacts,
     error,
     metrics,
+    verification,
+    provenance,
+    verificationReport,
     graphNodes,
     graphEdges,
     telemetry,
@@ -732,6 +792,7 @@ export function useAgentSocket(
     pendingReview,
     liveCodeStream,
     triggerRun,
+    cancelRun,
     sendEscalationAnswer,
     dismissReview,
     wsRef,

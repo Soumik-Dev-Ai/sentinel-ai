@@ -1,15 +1,15 @@
 /**
  * AgentBridge — connects the React UI to the real Python agent backend.
  *
- * Uses simulated data as fallback when the Python API is unavailable.
+ * Simulation is available only through an explicit demo call.
  * Configure AGENT_API_URL in .env to point to your running agent server.
  */
 
 import { TERMINAL_LINES, CODE_LINES } from "../data/simulatedData";
-
-const AGENT_API_URL = import.meta.env.VITE_AGENT_API_URL || "http://localhost:9000";
+import { authHeaders, resolveTransportConfig } from "../config/transport";
 
 export interface AgentResult {
+  provenance?: "live" | "simulated" | "legacy";
   success: boolean;
   goal: string;
   steps_taken: number;
@@ -131,21 +131,22 @@ function finalOutputFromResult(result: AgentResult): string {
 }
 
 /**
- * Call the real Python agent API. Falls back to simulation on failure.
+ * Call the real Python agent API. Propagates connection failures.
  */
 export async function runRealAgent(
   goal: string,
   inputText?: string,
   apiUrl?: string
 ): Promise<AgentResult> {
-  const url = apiUrl || AGENT_API_URL;
+  const url = apiUrl || resolveTransportConfig().apiBase;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 120000);
+  const headers = authHeaders({ "Content-Type": "application/json" });
 
   try {
     const response = await fetch(`${url}/api/run-agent`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({ goal, input: inputText || "" }),
       signal: controller.signal,
     });
@@ -161,10 +162,10 @@ export async function runRealAgent(
   } catch (err) {
     clearTimeout(timeout);
     console.warn(
-      `Agent API at ${url} unavailable, using simulation:`,
+      `Agent API at ${url} unavailable:`,
       err instanceof Error ? err.message : err
     );
-    return getSimulatedResult(goal);
+    throw err;
   }
 }
 
@@ -174,6 +175,7 @@ export async function runRealAgent(
 export function getSimulatedResult(goal: string): AgentResult {
   return {
     success: true,
+    provenance: "simulated",
     goal,
     steps_taken: 6,
     self_corrections: 1,

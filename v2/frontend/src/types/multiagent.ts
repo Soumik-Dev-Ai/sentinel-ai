@@ -96,3 +96,42 @@ export interface MemoryActivity {
   query?: string;
   n?: number;
 }
+
+export type VerificationStatus = "unverified" | "passed" | "failed";
+export type ProvenanceKind = "live" | "simulated" | "legacy";
+
+export interface AssertionEvidenceFE {
+  name: string;
+  kind: string;
+  status: "passed" | "failed" | "inconclusive" | "skipped";
+  expected: string;
+  observed: string;
+  reason: string;
+  trusted?: boolean;
+}
+
+export interface VerificationReportFE {
+  schema_version?: number;
+  verification: VerificationStatus;
+  requires_human_review?: boolean;
+  spec_digest?: string;
+  reason?: string | null;
+  failure_stage?: string | null;
+  checks: AssertionEvidenceFE[];
+  passed_count: number;
+  failed_count: number;
+  inconclusive_count: number;
+}
+export interface RunResultContract {
+  schema_version: 1;
+  run_id: string;
+  attempt_id: string | null;
+  status: "pending" | "running" | "waiting" | "succeeded" | "failed" | "cancelled" | "timed_out";
+  success: boolean;
+  verification: "unverified" | "passed" | "failed";
+  provenance: "live" | "simulated" | "legacy";
+  reason: string | null;
+  artifacts: Record<string, string>;
+  timing: Record<string, number>;
+  usage: Record<string, unknown>;
+}

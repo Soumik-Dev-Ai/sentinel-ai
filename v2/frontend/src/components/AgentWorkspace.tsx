@@ -1,268 +1,330 @@
-﻿import React, { useEffect, useRef, useState, useCallback } from "react";
-import { motion, AnimatePresence, LayoutGroup } from "framer-motion";
-import ReactMarkdown from "react-markdown";
-import { useMemo } from "react";
-import type { TerminalLine, CodeLine } from "../services/agentBridge";
+﻿import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { inferLanguageFromPath } from "../hooks/useAgentSocket";
 import type { AgentPhase } from "../hooks/useAgentSocket";
+import type { CodeLine, TerminalLine } from "../services/agentBridge";
 import type {
-  GraphNode,
   GraphEdgeFE,
-  TelemetryUpdate,
+  GraphNode,
   NeedsHumanReview,
+  ProvenanceKind,
+  TelemetryUpdate,
+  VerificationReportFE,
+  VerificationStatus,
 } from "../types/multiagent";
 import { ExecutionGraph } from "./ExecutionGraph";
-import { TelemetryDashboard } from "./TelemetryDashboard";
 import { HumanReviewModal } from "./HumanReviewModal";
+import { TelemetryDashboard } from "./TelemetryDashboard";
 
-const SMOOTH_SPRING = { type: "spring" as const, stiffness: 100, damping: 22, mass: 0.8 };
+const ROW_HEIGHT = 22;
+const VIRTUAL_THRESHOLD = 120;
+const OVERSCAN_ROWS = 12;
 
-/* =====================================================================
-   CodeBox – Shows generated code
-   ===================================================================== */
-const CodeBox: React.FC<{ lines: CodeLine[]; running: boolean }> = ({ lines, running }) => {
+function getCodeStyle(type: string): React.CSSProperties {
+  switch (type) {
+    case "comment":
+      return { color: "hsl(var(--muted-foreground))", fontStyle: "italic" };
+    case "code":
+      return { color: "hsl(var(--foreground))" };
+    case "error":
+      return { color: "hsl(0, 84%, 60%)", textDecoration: "line-through", opacity: 0.6 };
+    case "recovery":
+      return { color: "hsl(280, 80%, 65%)", fontStyle: "italic" };
+    case "fix":
+    case "success":
+      return { color: "hsl(var(--primary))", fontWeight: 600 };
+    default:
+      return { color: "hsl(var(--muted-foreground))" };
+  }
+}
+
+function getTerminalStyle(type: string): React.CSSProperties {
+  switch (type) {
+    case "step":
+    case "user":
+    case "success":
+      return { color: "hsl(var(--primary))", fontWeight: 500 };
+    case "action":
+    case "tool":
+      return { color: "hsl(var(--accent))" };
+    case "error":
+      return { color: "hsl(0, 84%, 60%)" };
+    case "recovery":
+      return { color: "hsl(280, 80%, 65%)" };
+    default:
+      return { color: "hsl(var(--muted-foreground))" };
+  }
+}
+
+const CodeBox = memo<{ lines: CodeLine[]; running: boolean }>(({ lines, running }) => {
   const scrollRef = useRef<HTMLDivElement>(null);
-  
-  const [displayedLines, setDisplayedLines] = useState<CodeLine[]>(lines);
-  const [isErasing, setIsErasing] = useState(false);
-  const [isTyping, setIsTyping] = useState(false);
 
-  // Sync incoming lines or trigger animations
   useEffect(() => {
-    if (isErasing || isTyping) return;
-    
-    // Trigger Erase if lines dropped (rewrite)
-    if (lines.length < displayedLines.length && displayedLines.length > 2) {
-      setIsErasing(true);
-      return;
-    }
-    
-    // Trigger Typing if lines suddenly jumped (a large file was dropped in)
-    if (lines.length > displayedLines.length && lines.length - displayedLines.length > 2) {
-      setIsTyping(true);
-      return;
-    }
-    
-    setDisplayedLines(lines);
-  }, [lines, isErasing, isTyping, displayedLines.length]);
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [lines.length]);
 
-  // The Backspace Animation Loop
-  useEffect(() => {
-    if (!isErasing) return;
-    
-    const timer = setInterval(() => {
-      setDisplayedLines(prev => {
-        const next = [...prev];
-        if (next.length === 0) {
-          setIsErasing(false);
-          return next;
-        }
-        
-        const lastLineIdx = next.length - 1;
-        const lastLine = next[lastLineIdx];
-        
-        if (!lastLine.text || lastLine.text.trim() === "") {
-          next.pop();
-        } else {
-          // Erase chunk of characters for fast backspace
-          next[lastLineIdx] = { ...lastLine, text: lastLine.text.substring(0, lastLine.text.length - 5) };
-        }
-        
-        return next;
-      });
-    }, 15);
-    
-    return () => clearInterval(timer);
-  }, [isErasing]);
-
-  // The Typing Animation Loop
-  useEffect(() => {
-    if (!isTyping) return;
-    
-    const timer = setInterval(() => {
-      setDisplayedLines(prev => {
-        if (prev.length === 0 && lines.length > 0) {
-          return [{ ...lines[0], text: "" }];
-        }
-        
-        const currentLineIdx = prev.length - 1;
-        const currentText = prev[currentLineIdx]?.text || "";
-        const targetText = lines[currentLineIdx]?.text || "";
-        
-        // If current line is fully typed
-        if (currentText.length >= targetText.length) {
-          if (prev.length < lines.length) {
-            // Move to next line
-            return [...prev, { ...lines[prev.length], text: "" }];
-          } else {
-            // Done typing all lines
-            setIsTyping(false);
-            return lines;
-          }
-        }
-        
-        // Add chunk of characters for fast typing
-        const charsToAdd = 8;
-        const nextText = targetText.substring(0, currentText.length + charsToAdd);
-        const nextArray = [...prev];
-        nextArray[currentLineIdx] = { ...lines[currentLineIdx], text: nextText };
-        return nextArray;
-      });
-    }, 15);
-    
-    return () => clearInterval(timer);
-  }, [isTyping, lines]);
-
-  // Auto-scroll to bottom
-  useEffect(() => {
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-    }
-  }, [displayedLines]);
-
-  const getStyle = (type: string): React.CSSProperties => {
-    switch (type) {
-      case "comment": return { color: "hsl(var(--muted-foreground))", fontStyle: "italic" };
-      case "code": return { color: "hsl(var(--foreground))" };
-      case "error": return { color: "hsl(0, 84%, 60%)", textDecoration: "line-through", opacity: 0.6 };
-      case "recovery": return { color: "hsl(280, 80%, 65%)", fontStyle: "italic" };
-      case "fix": return { color: "hsl(var(--primary))", fontWeight: 600 };
-      case "success": return { color: "hsl(var(--primary))", fontWeight: 600 };
-      default: return { color: "hsl(var(--muted-foreground))" };
-    }
-  };
+  const visibleLines = lines.length > 800 ? lines.slice(-800) : lines;
 
   return (
     <div className="flex flex-col h-full">
-      <div className="flex items-center gap-2 px-2 py-3" style={{ borderBottom: "1px solid hsl(var(--border))" }}>
+      <div
+        className="flex items-center gap-2 px-2 py-3"
+        style={{ borderBottom: "1px solid hsl(var(--border))" }}
+      >
         <div className="flex gap-1.5">
           <div className="w-2.5 h-2.5 rounded-full bg-red-500/70" />
           <div className="w-2.5 h-2.5 rounded-full bg-yellow-500/70" />
           <div className="w-2.5 h-2.5 rounded-full bg-green-500/70" />
         </div>
-        <span className="text-[10px] uppercase tracking-widest text-[hsl(var(--muted-foreground))] ml-2">Code Generation</span>
-        {(running || isErasing || isTyping) && (
-          <motion.div className="ml-auto w-2 h-2 rounded-full bg-[hsl(var(--primary))]" animate={{ opacity: [1, 0.3, 1] }} transition={{ duration: 1.2, repeat: Infinity }} />
+        <span className="text-[10px] uppercase tracking-widest text-[hsl(var(--muted-foreground))] ml-2">
+          Code Generation
+        </span>
+        {running && (
+          <div className="ml-auto w-2 h-2 rounded-full bg-[hsl(var(--primary))] animate-pulse" />
         )}
       </div>
-      <div ref={scrollRef} className="flex-1 overflow-y-auto px-2 py-4 terminal-text" style={{ background: "hsl(0, 0%, 6%)" }}>
-        {displayedLines.map((line, idx) => (
-          <motion.div
-            key={idx}
-            initial={{ opacity: 0, x: -8 }}
-            animate={{ opacity: 1, x: 0 }}
-            transition={{ duration: 0.3 }}
-            style={getStyle(line.type)}
-            className="py-0.5"
-          >
+      <div
+        ref={scrollRef}
+        className="flex-1 overflow-y-auto px-2 py-4 terminal-text"
+        style={{ background: "hsl(0, 0%, 6%)" }}
+      >
+        {visibleLines.map((line, idx) => (
+          <div key={idx} style={getCodeStyle(line.type)} className="py-0.5">
             {line.text || "\u00A0"}
-          </motion.div>
+          </div>
         ))}
-        {(running || isErasing || isTyping) && <span className="terminal-cursor" />}
+        {running && <span className="terminal-cursor" />}
       </div>
     </div>
   );
-};
-/* =====================================================================
-   CodeBox ?" Shows generated code
-   ===================================================================== */
-const TerminalBox: React.FC<{ lines: TerminalLine[]; running: boolean }> = ({ lines, running }) => {
-  const scrollRef = useRef<HTMLDivElement>(null);
-  
-  useEffect(() => {
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-    }
-  }, [lines]);
+});
 
-  const getStyle = (type: string): React.CSSProperties => {
-    switch (type) {
-      case "system": return { color: "hsl(var(--muted-foreground))" };
-      case "user": return { color: "hsl(var(--primary))", fontWeight: 500 };
-      case "agent": return { color: "hsl(var(--foreground))" };
-      case "tool": return { color: "hsl(var(--accent))" };
-      case "error": return { color: "hsl(0, 84%, 60%)" };
-      case "recovery": return { color: "hsl(280, 80%, 65%)" };
-      case "success": return { color: "hsl(var(--primary))", fontWeight: 500 };
-      default: return { color: "hsl(var(--muted-foreground))" };
-    }
-  };
+const TerminalBox = memo<{
+  lines: TerminalLine[];
+  droppedCount?: number;
+  running: boolean;
+}>(({ lines, droppedCount = 0, running }) => {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportH, setViewportH] = useState(420);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    setViewportH(el.clientHeight || 420);
+    el.scrollTop = el.scrollHeight;
+    setScrollTop(el.scrollTop);
+  }, [lines.length]);
+
+  const handleScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    setScrollTop(e.currentTarget.scrollTop);
+    setViewportH(e.currentTarget.clientHeight || 420);
+  }, []);
+
+  const useVirtual = lines.length > VIRTUAL_THRESHOLD;
+  const startIdx = useVirtual
+    ? Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN_ROWS)
+    : 0;
+  const endIdx = useVirtual
+    ? Math.min(lines.length, Math.ceil((scrollTop + viewportH) / ROW_HEIGHT) + OVERSCAN_ROWS)
+    : lines.length;
+  const topPad = useVirtual ? startIdx * ROW_HEIGHT : 0;
+  const bottomPad = useVirtual ? Math.max(0, (lines.length - endIdx) * ROW_HEIGHT) : 0;
+  const slice = lines.slice(startIdx, endIdx);
 
   return (
     <div className="flex flex-col h-full">
-      <div className="flex items-center gap-2 px-2 py-3" style={{ borderBottom: "1px solid hsl(var(--border))" }}>
+      <div
+        className="flex items-center gap-2 px-2 py-3"
+        style={{ borderBottom: "1px solid hsl(var(--border))" }}
+      >
         <div className="flex gap-1.5">
           <div className="w-2.5 h-2.5 rounded-full bg-red-500/70" />
           <div className="w-2.5 h-2.5 rounded-full bg-yellow-500/70" />
           <div className="w-2.5 h-2.5 rounded-full bg-green-500/70" />
         </div>
-        <span className="text-[10px] uppercase tracking-widest text-[hsl(var(--muted-foreground))] ml-2">Terminal</span>
+        <span className="text-[10px] uppercase tracking-widest text-[hsl(var(--muted-foreground))] ml-2">
+          Terminal ({lines.length}{droppedCount > 0 ? `, +${droppedCount} trimmed` : ""})
+        </span>
       </div>
-      <div ref={scrollRef} className="flex-1 overflow-y-auto px-2 py-4 terminal-text" style={{ background: "hsl(0, 0%, 10%)" }}>
-        {lines.map((line, idx) => (
-          <div key={idx} style={getStyle(line.type)} className="py-0.5 whitespace-pre-wrap">
-            
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        data-testid="terminal-scroll"
+        className="flex-1 overflow-y-auto px-2 py-4 terminal-text"
+        style={{ background: "hsl(0, 0%, 10%)" }}
+      >
+        {topPad > 0 && <div style={{ height: topPad }} aria-hidden="true" />}
+        {slice.map((line, offset) => (
+          <div
+            key={startIdx + offset}
+            style={getTerminalStyle(line.type)}
+            className="py-0.5 whitespace-pre-wrap"
+          >
             {line.text}
           </div>
         ))}
-        {running && <span className="terminal-cursor" /> }
+        {bottomPad > 0 && <div style={{ height: bottomPad }} aria-hidden="true" />}
+        {running && <span className="terminal-cursor" />}
       </div>
     </div>
   );
-};
-/* =====================================================================
-   FinalContent — Typewriter final output
-   ===================================================================== */
-const FinalContent: React.FC<{ report: string }> = ({ report }) => {
+});
+
+export function buildReportExportText(
+  goal: string,
+  report: string,
+  generatedCode: Record<string, string>,
+  outputArtifacts: Record<string, unknown>
+): string {
+  const parts = [`Goal: ${goal}`, "", report.trim()];
+  const artKeys = Object.keys(outputArtifacts || {});
+  if (artKeys.length > 0) {
+    parts.push("", "Declared Artifacts:", ...artKeys.map((k) => `- ${k}`));
+  }
+  const codeEntries = Object.entries(generatedCode || {});
+  if (codeEntries.length > 0) {
+    parts.push("", "=== Canonical Generated Files ===");
+    for (const [filename, content] of codeEntries) {
+      const lang = inferLanguageFromPath(filename);
+      parts.push(`\n--- ${filename} (${lang}) ---\n${content}`);
+    }
+  }
+  return parts.join("\n");
+}
+
+const FinalContent = memo<{
+  goal: string;
+  report: string;
+  generatedCode: Record<string, string>;
+  outputArtifacts: Record<string, unknown>;
+}>(({ goal, report, generatedCode, outputArtifacts }) => {
+  const codeEntries = useMemo(() => Object.entries(generatedCode || {}), [generatedCode]);
+  const artifactKeys = useMemo(() => Object.keys(outputArtifacts || {}), [outputArtifacts]);
+
+  const handleExportText = useCallback(() => {
+    const txt = buildReportExportText(goal, report, generatedCode, outputArtifacts);
+    const blob = new Blob([txt], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "sentinel_run_report.txt";
+    a.click();
+    URL.revokeObjectURL(url);
+  }, [goal, report, generatedCode, outputArtifacts]);
+
   return (
     <div className="flex flex-col h-full">
-      <div className="flex items-center gap-2 px-2 py-3" style={{ borderBottom: "1px solid hsla(119, 99%, 46%, 0.15)" }}>
+      <div
+        className="flex items-center gap-2 px-3 py-3"
+        style={{ borderBottom: "1px solid hsla(119, 99%, 46%, 0.15)" }}
+      >
         <div className="flex gap-1.5">
           <div className="w-2.5 h-2.5 rounded-full" style={{ background: "hsl(var(--primary))", opacity: 0.7 }} />
           <div className="w-2.5 h-2.5 rounded-full" style={{ background: "hsl(var(--primary))", opacity: 0.4 }} />
           <div className="w-2.5 h-2.5 rounded-full" style={{ background: "hsl(var(--primary))", opacity: 0.2 }} />
         </div>
-        <span className="text-[10px] uppercase tracking-widest text-[hsl(var(--primary))] ml-2 font-medium">Agent Report — Complete</span>
+        <span className="text-[10px] uppercase tracking-widest text-[hsl(var(--primary))] ml-2 font-medium">
+          Agent Report — Complete
+        </span>
+        <button
+          type="button"
+          onClick={handleExportText}
+          className="ml-auto px-2.5 py-1 rounded text-[10px] uppercase tracking-wider border border-[hsl(var(--border))] text-[hsl(var(--foreground))] hover:bg-white/5 cursor-pointer"
+        >
+          Export Text
+        </button>
       </div>
-      <div className="flex-1 overflow-y-auto px-4 py-6 md:px-6 md:py-8" style={{ background: "hsl(0, 0%, 5%)" }}>
-        <div className="space-y-4 text-sm text-[hsl(var(--foreground))] font-light leading-relaxed">
+      <div
+        data-testid="final-report-body"
+        className="flex-1 overflow-y-auto px-4 py-6 md:px-6 md:py-8"
+        style={{ background: "hsl(0, 0%, 5%)" }}
+      >
+        <div className="space-y-3 text-sm text-[hsl(var(--foreground))] font-light leading-relaxed">
           {report.split("\n").map((para, i) => {
             if (para.startsWith("####") || para.startsWith("###")) {
-              return <h3 key={i} className="text-lg text-[hsl(var(--primary))] font-semibold mt-4 mb-2">{para.replace(/#/g, "").trim()}</h3>;
+              return (
+                <h3 key={i} className="text-lg text-[hsl(var(--primary))] font-semibold mt-4 mb-2">
+                  {para.replace(/#/g, "").trim()}
+                </h3>
+              );
             }
             if (para.startsWith("```")) return null;
-            if (para.startsWith("def ") || para.startsWith("    ") || para.startsWith("class ") || para.startsWith("import ") || para.startsWith("from ")) {
-              return <pre key={i} className="terminal-text px-4 py-1" style={{ color: "hsl(var(--foreground))", margin: 0 }}>{para}</pre>;
-            }
-            return <p key={i}>{para}</p>;
+            return <p key={i} className="whitespace-pre-wrap">{para}</p>;
           })}
+
+          {artifactKeys.length > 0 && (
+            <div className="pt-3 border-t border-white/10">
+              <h4 className="text-xs uppercase tracking-widest text-[hsl(var(--primary))] mb-2">
+                Declared Artifacts
+              </h4>
+              <ul className="list-disc pl-5 text-xs space-y-1">
+                {artifactKeys.map((k) => (
+                  <li key={k}>{k}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {codeEntries.length > 0 && (
+            <div className="pt-4 border-t border-white/10 space-y-4">
+              <h4 className="text-xs uppercase tracking-widest text-[hsl(var(--primary))]">
+                Generated Source Artifacts ({codeEntries.length})
+              </h4>
+              {codeEntries.map(([filename, content]) => {
+                const lang = inferLanguageFromPath(filename);
+                return (
+                  <div
+                    key={filename}
+                    data-testid="artifact-code-block"
+                    data-path={filename}
+                    data-language={lang}
+                    className="rounded-xl overflow-hidden border border-white/10 bg-black/50"
+                  >
+                    <div className="flex items-center justify-between px-3 py-1.5 text-[11px] bg-white/5 border-b border-white/10">
+                      <span className="font-mono text-[hsl(var(--foreground))]">{filename}</span>
+                      <span className="uppercase tracking-wider text-[10px] text-[hsl(var(--primary))]">
+                        {lang}
+                      </span>
+                    </div>
+                    <pre className="p-3 text-xs font-mono overflow-x-auto text-[hsl(var(--foreground))]">
+                      <code className={`language-${lang}`}>{content}</code>
+                    </pre>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
     </div>
   );
-};
+});
 
-/* =====================================================================
-   AgentWorkspace — full lifecycle driven by hook state
-   ===================================================================== */
 type WorkPhase = "RUNNING" | "DONE" | "MERGED";
 
 interface AgentWorkspaceProps {
   goal: string;
   inputText?: string;
   terminalLines: TerminalLine[];
+  droppedTerminalCount?: number;
   codeLines: CodeLine[];
   liveCodeStream?: string;
   phase: AgentPhase;
   finalReport: string;
+  generatedCode?: Record<string, string>;
+  outputArtifacts?: Record<string, unknown>;
   error: string | null;
   metrics: Record<string, any>;
-
-  // multi-agent additions
+  verification?: VerificationStatus;
+  provenance?: ProvenanceKind;
+  verificationReport?: VerificationReportFE | null;
   graphNodes: GraphNode[];
   graphEdges: GraphEdgeFE[];
   telemetry: TelemetryUpdate | null;
   pendingReview: NeedsHumanReview | null;
   startedAt: number | null;
+  onCancelRun?: () => void;
   onEscalationAnswer: (id: string, answer: string) => void;
   onDismissReview: () => void;
 }
@@ -270,17 +332,24 @@ interface AgentWorkspaceProps {
 export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
   goal,
   terminalLines,
+  droppedTerminalCount = 0,
   codeLines,
   liveCodeStream = "",
   phase: agentPhase,
   finalReport,
+  generatedCode = {},
+  outputArtifacts = {},
   error,
   metrics,
+  verification = "unverified",
+  provenance = "live",
+  verificationReport = null,
   graphNodes,
   graphEdges,
   telemetry,
   pendingReview,
   startedAt,
+  onCancelRun,
   onEscalationAnswer,
   onDismissReview,
 }) => {
@@ -288,22 +357,18 @@ export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
 
   useEffect(() => {
     if (agentPhase === "done") {
-      const t = setTimeout(() => setWorkPhase("DONE"), 500);
+      const t = setTimeout(() => setWorkPhase("DONE"), 300);
       return () => clearTimeout(t);
     }
-    // Do not set workPhase to DONE on "error", as errors are often recoverable in the multi-agent loop.
   }, [agentPhase]);
 
   useEffect(() => {
     setWorkPhase("RUNNING");
   }, [goal]);
 
-  const handleShowFinal = useCallback(() => {
-    setWorkPhase("MERGED");
-  }, []);
+  const handleShowFinal = useCallback(() => setWorkPhase("MERGED"), []);
 
   const isMerged = workPhase === "MERGED";
-  const isDone = workPhase === "DONE" || isMerged;
   const running = agentPhase === "running";
 
   const displayLines = useMemo(() => {
@@ -321,14 +386,10 @@ export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
   }, [liveCodeStream, codeLines]);
 
   return (
-    <motion.div
-      className="w-full min-h-screen flex flex-col items-center justify-start px-4 py-24"
+    <div
+      className="w-full min-h-screen flex flex-col items-center justify-start px-3 sm:px-4 py-20"
       style={{ background: "hsl(var(--hero-bg))" }}
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      transition={{ duration: 0.5 }}
     >
-      {/* Human-in-the-loop escalation modal */}
       <HumanReviewModal
         review={pendingReview}
         onSubmit={onEscalationAnswer}
@@ -336,58 +397,47 @@ export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
       />
 
       {error && (
-        <motion.div
+        <div
+          role="alert"
           className="mb-4 px-6 py-3 rounded-xl text-sm"
           style={{
             background: "hsla(0, 84%, 30%, 0.3)",
             color: "hsl(0, 84%, 70%)",
             border: "1px solid hsla(0, 84%, 50%, 0.3)",
           }}
-          initial={{ opacity: 0, y: -10 }}
-          animate={{ opacity: 1, y: 0 }}
         >
           {error}
-        </motion.div>
+        </div>
       )}
 
-      <motion.div
-        className="mb-6 text-center relative flex flex-col items-center justify-center w-full"
-        initial={{ opacity: 0, y: -10 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ delay: 0.2 }}
-      >
+      <div className="mb-6 text-center relative flex flex-col items-center justify-center w-full">
         {isMerged && (
           <button
+            type="button"
             onClick={() => setWorkPhase("DONE")}
-            className="absolute left-0 top-1/2 -translate-y-1/2 flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold uppercase tracking-widest transition-all text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] hover:bg-[rgba(255,255,255,0.05)]"
+            className="sm:absolute sm:left-0 sm:top-1/2 sm:-translate-y-1/2 mb-2 sm:mb-0 flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold uppercase tracking-widest text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] hover:bg-white/5 cursor-pointer"
           >
-            <svg viewBox="0 0 24 24" fill="none" className="w-4 h-4" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M19 12H5M12 19l-7-7 7-7" />
-            </svg>
             Back to Graph
           </button>
         )}
         <p className="text-[10px] uppercase tracking-widest text-[hsl(var(--muted-foreground))] mb-1">
           {isMerged ? "Final Report" : "Processing Goal • Multi-Agent v2"}
         </p>
+        <p className="text-xs uppercase tracking-widest mb-1 text-[hsl(var(--muted-foreground))]">
+          Verification: {verification} · {provenance === "legacy" ? "Historical" : provenance}
+          {verificationReport?.failed_count ? ` (${verificationReport.failed_count} failed)` : ""}
+        </p>
         <p className="text-sm text-[hsl(var(--foreground))] font-light max-w-lg truncate">
           "{goal}"
         </p>
-      </motion.div>
+      </div>
 
-      {/* ====== Multi-Agent Top Row: Execution Graph + Telemetry ====== */}
       {!isMerged && (
-        <motion.div
-          className="w-full grid gap-4 mb-6"
-          style={{
-            maxWidth: "95rem",
-            gridTemplateColumns: "minmax(0, 2.5fr) minmax(280px, 1fr)",
-          }}
-          initial={{ opacity: 0, y: -20 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ delay: 0.15 }}
+        <div
+          className="w-full grid grid-cols-1 lg:grid-cols-3 gap-4 mb-6"
+          style={{ maxWidth: "95rem" }}
         >
-          <div className="glass rounded-2xl overflow-hidden h-[420px]">
+          <div className="glass rounded-2xl overflow-hidden h-[360px] lg:h-[420px] lg:col-span-2">
             <ExecutionGraph
               nodes={graphNodes}
               edges={graphEdges}
@@ -395,185 +445,93 @@ export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
               height="100%"
             />
           </div>
-          <div className="h-[420px]">
+          <div className="min-h-[260px] lg:h-[420px]">
             <TelemetryDashboard
               telemetry={telemetry}
               startedAt={startedAt}
               isRunning={running}
             />
           </div>
-        </motion.div>
+        </div>
       )}
 
-      <LayoutGroup>
-        <motion.div layout className="w-full" style={{ maxWidth: isMerged ? "48rem" : "72rem" }} transition={SMOOTH_SPRING}>
-          <motion.div
-            layout
-            className={`grid gap-4 ${isMerged ? "grid-cols-1" : "grid-cols-1 lg:grid-cols-2"}`}
-            transition={SMOOTH_SPRING}
-          >
-            {!isMerged && (
-              <motion.div
-                layout layoutId="box-left"
-                className="glass rounded-2xl overflow-hidden h-[420px] md:h-[500px]"
-                initial={{ opacity: 0, x: -60, scale: 0.92 }}
-                animate={{ opacity: 1, x: 0, scale: 1 }}
-                exit={{ opacity: 0, x: -30, scale: 0.95, filter: "blur(8px)", transition: { duration: 0.5, ease: [0.4, 0, 0.2, 1] } }}
-                transition={{ duration: 0.7, ease: [0.16, 1, 0.3, 1], delay: 0.3, layout: SMOOTH_SPRING }}
-              >
-                <TerminalBox lines={terminalLines} running={running} />
-              </motion.div>
-            )}
-            {!isMerged && (
-              <motion.div
-                layout layoutId="box-right"
-                className="glass rounded-2xl overflow-hidden h-[420px] md:h-[500px]"
-                initial={{ opacity: 0, x: 60, scale: 0.92 }}
-                animate={{ opacity: 1, x: 0, scale: 1 }}
-                exit={{ opacity: 0, x: 30, scale: 0.95, filter: "blur(8px)", transition: { duration: 0.5, ease: [0.4, 0, 0.2, 1] } }}
-                transition={{ duration: 0.7, ease: [0.16, 1, 0.3, 1], delay: 0.4, layout: SMOOTH_SPRING }}
-              >
-                <CodeBox lines={displayLines} running={running} />
-              </motion.div>
-            )}
-            {isMerged && (
-              <motion.div
-                layout layoutId="box-merged"
-                className="glass-green rounded-2xl overflow-hidden h-[500px] md:h-[560px] animate-pulse-glow"
-                initial={{ opacity: 0, scale: 0.92, y: 20 }}
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                transition={{ duration: 0.8, ease: [0.16, 1, 0.3, 1], delay: 0.15, layout: SMOOTH_SPRING }}
-              >
-                <FinalContent report={finalReport} />
-              </motion.div>
-            )}
-          </motion.div>
-        </motion.div>
-      </LayoutGroup>
-
-      <motion.div
-        className="mt-8 flex flex-col items-center gap-4"
-        layout
-        transition={SMOOTH_SPRING}
-      >
-        <AnimatePresence mode="wait">
-          {workPhase === "RUNNING" && (
-            <motion.div
-              key="running"
-              className="flex items-center gap-3"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0, y: -10 }}
-              transition={{ duration: 0.3 }}
-            >
-              <motion.div
-                className="w-2 h-2 rounded-full bg-[hsl(var(--primary))]"
-                animate={{ opacity: [1, 0.3, 1] }}
-                transition={{ duration: 1, repeat: Infinity }}
+      <div className="w-full" style={{ maxWidth: isMerged ? "54rem" : "72rem" }}>
+        <div className={`grid gap-4 ${isMerged ? "grid-cols-1" : "grid-cols-1 lg:grid-cols-2"}`}>
+          {!isMerged && (
+            <div className="glass rounded-2xl overflow-hidden h-[380px] md:h-[480px]">
+              <TerminalBox
+                lines={terminalLines}
+                droppedCount={droppedTerminalCount}
+                running={running}
               />
-              <span className="text-xs text-[hsl(var(--muted-foreground))] uppercase tracking-widest">
-                {agentPhase === "idle"
-                  ? "Connecting..."
-                  : "Multi-Agent Pipeline Processing..."}
-              </span>
-            </motion.div>
+            </div>
           )}
-          {workPhase === "DONE" && (
-            <motion.div
-              key="done"
-              className="flex flex-col items-center gap-4"
-              initial={{ opacity: 0, y: 15 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -10 }}
-              transition={{ duration: 0.5, ease: [0.16, 1, 0.3, 1] }}
-            >
-              <div className="flex items-center gap-3">
-                <motion.div
-                  className="w-6 h-6 rounded-full flex items-center justify-center"
-                  style={{ background: "hsla(119, 99%, 46%, 0.15)" }}
-                  initial={{ scale: 0 }}
-                  animate={{ scale: 1 }}
-                  transition={{ type: "spring", stiffness: 300, damping: 15, delay: 0.2 }}
-                >
-                  <svg
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    className="w-3.5 h-3.5"
-                    stroke="hsl(var(--primary))"
-                    strokeWidth="2.5"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <path d="M5 13l4 4L19 7" />
-                  </svg>
-                </motion.div>
-                <span className="text-xs text-[hsl(var(--primary))] uppercase tracking-widest font-medium">
-                  Process Finished
-                </span>
+          {!isMerged && (
+            <div className="glass rounded-2xl overflow-hidden h-[380px] md:h-[480px]">
+              <CodeBox lines={displayLines} running={running} />
+            </div>
+          )}
+          {isMerged && (
+            <div className="glass-green rounded-2xl overflow-hidden h-[500px] md:h-[580px]">
+              <FinalContent
+                goal={goal}
+                report={finalReport}
+                generatedCode={generatedCode}
+                outputArtifacts={outputArtifacts}
+              />
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="mt-8 flex flex-col items-center gap-4">
+        {workPhase === "RUNNING" && (
+          <div className="flex items-center gap-4">
+            <span className="text-xs text-[hsl(var(--muted-foreground))] uppercase tracking-widest">
+              {agentPhase === "idle" ? "Connecting..." : "Multi-Agent Pipeline Processing..."}
+            </span>
+            {running && onCancelRun && (
+              <button
+                type="button"
+                onClick={onCancelRun}
+                className="px-3 py-1 rounded-lg text-xs uppercase tracking-wider border border-red-500/40 text-red-400 hover:bg-red-500/10 cursor-pointer"
+              >
+                Cancel Run
+              </button>
+            )}
+          </div>
+        )}
+        {workPhase === "DONE" && (
+          <div className="flex flex-col items-center gap-4">
+            <span className="text-xs text-[hsl(var(--primary))] uppercase tracking-widest font-medium">
+              Process Finished
+            </span>
+            {metrics.steps > 0 && (
+              <div className="flex flex-wrap gap-4 justify-center text-[10px] text-[hsl(var(--muted-foreground))] uppercase tracking-widest">
+                <span>Subtasks: {metrics.subtasksTotal ?? metrics.steps}</span>
+                <span>Resolved: {metrics.subtasksResolved ?? metrics.steps}</span>
+                <span>Corrections: {metrics.selfCorrections}</span>
+                <span>Switches: {metrics.providerSwitches}</span>
+                {metrics.tokensTotal > 0 && <span>Tokens: {metrics.tokensTotal}</span>}
+                {metrics.costTotalUsd > 0 && (
+                  <span>Cost: ${metrics.costTotalUsd.toFixed(4)}</span>
+                )}
               </div>
-              {metrics.steps > 0 && (
-                <div className="flex flex-wrap gap-4 justify-center text-[10px] text-[hsl(var(--muted-foreground))] uppercase tracking-widest">
-                  <span>Subtasks: {metrics.subtasksTotal ?? metrics.steps}</span>
-                  <span>
-                    Resolved: {metrics.subtasksResolved ?? metrics.steps}
-                  </span>
-                  <span>Corrections: {metrics.selfCorrections}</span>
-                  <span>Switches: {metrics.providerSwitches}</span>
-                  {metrics.tokensTotal > 0 && (
-                    <span>Tokens: {metrics.tokensTotal}</span>
-                  )}
-                  {metrics.costTotalUsd > 0 && (
-                    <span>
-                      Cost: ${metrics.costTotalUsd.toFixed(4)}
-                    </span>
-                  )}
-                </div>
-              )}
-              <motion.button
-                onClick={handleShowFinal}
-                className="px-8 py-3.5 rounded-xl text-sm font-semibold uppercase tracking-widest cursor-pointer transition-all active:scale-[0.96]"
-                style={{
-                  background: "hsl(var(--primary))",
-                  color: "hsl(var(--primary-foreground))",
-                }}
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ delay: 0.4, duration: 0.5 }}
-                whileHover={{ scale: 1.03 }}
-                whileTap={{ scale: 0.97 }}
-              >
-                Show the Final Output
-              </motion.button>
-              <motion.p
-                className="text-[10px] text-[hsl(var(--muted-foreground))] tracking-widest uppercase"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 0.5 }}
-                transition={{ delay: 0.7 }}
-              >
-                The two panels will merge into the report
-              </motion.p>
-            </motion.div>
-          )}
-          {workPhase === "MERGED" && (
-            <motion.div
-              key="merged"
-              className="flex items-center gap-2"
-              initial={{ opacity: 0, y: 10 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ delay: 0.6, duration: 0.4 }}
+            )}
+            <button
+              type="button"
+              onClick={handleShowFinal}
+              className="px-8 py-3.5 rounded-xl text-sm font-semibold uppercase tracking-widest cursor-pointer"
+              style={{
+                background: "hsl(var(--primary))",
+                color: "hsl(var(--primary-foreground))",
+              }}
             >
-              <div className="w-2 h-2 rounded-full bg-[hsl(var(--primary))]" />
-              <span className="text-[10px] uppercase tracking-widest text-[hsl(var(--muted-foreground))]">
-                Sentinel AI 2.0 • Multi-Agent System
-              </span>
-            </motion.div>
-          )}
-        </AnimatePresence>
-      </motion.div>
-    </motion.div>
+              Show the Final Output
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
   );
 };
-
-
-
-
