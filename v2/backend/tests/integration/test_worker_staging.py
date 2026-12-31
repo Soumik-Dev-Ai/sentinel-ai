@@ -14,6 +14,7 @@ from backend.execution.worker import (
     ExecutionPolicy,
     ExecutionService,
     IsolationPolicy,
+    SubprocessWorkerBackend,
     probe_runtime_capabilities,
 )
 from backend.execution.workspace import WorkspaceManifest, WorkspaceStager
@@ -28,7 +29,7 @@ def _service(tmp_path: Path) -> tuple[ExecutionService, WorkspaceStager]:
         staging_root=tmp_path / "_staging",
         artifacts_root=tmp_path / "_artifacts",
     )
-    return ExecutionService(stager=stager), stager
+    return ExecutionService(stager=stager, isolated_backend=SubprocessWorkerBackend()), stager
 
 
 def test_staging_preserves_imports_inputs_and_declared_outputs_only(tmp_path: Path) -> None:

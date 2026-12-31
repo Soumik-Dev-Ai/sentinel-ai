@@ -182,6 +182,15 @@ def build_sanitized_env(scratch_dir: Path, runtime: RuntimeName | None = None) -
         env["CGO_ENABLED"] = "0"
         env["GOCACHE"] = go_cache
         env["GOTMPDIR"] = scratch_str
+    if runtime == "rust":
+        for key, subdir in (("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")):
+            val = os.environ.get(key)
+            if val:
+                env[key] = val
+            else:
+                candidate = Path.home() / subdir
+                if candidate.is_dir():
+                    env[key] = str(candidate)
     return env
 
 
