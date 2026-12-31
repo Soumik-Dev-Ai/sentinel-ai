@@ -86,4 +86,4 @@ jobs:
         run: |
           docker run -d --name smoke -p 127.0.0.1:7860:7860 sentinel-api:ci
           trap 'docker logs smoke; docker rm -f smoke' EXIT
-          curl --retry 20 --retry-connrefused --retry-delay 2 -fsS http://127.0.0.1:7860/health
+          curl --retry 20 --retry-all-errors --retry-connrefused --retry-delay 2 -fsS http://127.0.0.1:7860/health

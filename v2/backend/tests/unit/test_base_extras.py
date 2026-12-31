@@ -75,7 +75,7 @@ def test_extract_result_non_dict() -> None:
 def test_resolve_safe_path_absolute_raises() -> None:
     d = Path(mkdtemp())
     try:
-        resolve_safe_path(d, "C:\\Windows\\system32")
+        resolve_safe_path(d, str(d))
         raise AssertionError("Should have raised")
     except ValueError as e:
         assert "not allowed" in str(e).lower() or "escapes" in str(e).lower()

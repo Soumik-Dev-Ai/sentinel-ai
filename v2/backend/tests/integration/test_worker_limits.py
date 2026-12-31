@@ -14,6 +14,7 @@ from backend.execution.worker import (
     ExecutionPolicy,
     ExecutionService,
     IsolationPolicy,
+    SubprocessWorkerBackend,
     probe_runtime_capabilities,
 )
 from backend.execution.workspace import WorkspaceManifest, WorkspaceStager
@@ -31,7 +32,8 @@ from backend.tools.test_run import RunTestsTool
 
 def _service(tmp_path: Path) -> ExecutionService:
     return ExecutionService(
-        stager=WorkspaceStager(tmp_path / "_stg", tmp_path / "_art")
+        stager=WorkspaceStager(tmp_path / "_stg", tmp_path / "_art"),
+        isolated_backend=SubprocessWorkerBackend(),
     )
 
 
@@ -160,7 +162,7 @@ def test_shared_compile_run_deadline_and_missing_runtime_refusal(tmp_path: Path)
         ("javascript", "main.js", "console.log('js-ok')\n"),
         ("c", "main.c", "#include <stdio.h>\nint main(){puts(\"c-ok\");return 0;}\n"),
         ("cpp", "main.cpp", "#include <iostream>\nint main(){std::cout<<\"cpp-ok\";return 0;}\n"),
-        ("go", "main.go", "package main\nfunc main(){println(\"go-ok\")}\n"),
+        ("go", "main.go", 'package main\nimport "fmt"\nfunc main(){fmt.Println("go-ok")}\n'),
         ("rust", "main.rs", "fn main(){println!(\"rs-ok\");}\n"),
     ]:
         (ws / filename).write_text(src, encoding="utf-8")

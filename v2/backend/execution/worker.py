@@ -490,7 +490,9 @@ class DockerWorkerBackend:
                     max_bytes -= len(data)
                     if max_bytes < 0:
                         raise ValueError("oversize")
-                    (attempt_dir / name).write_bytes(data)
+                    target = attempt_dir / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
                 result.stdout = text
             except (TypeError, ValueError, OSError) as exc:
                 raise ManifestValidationError("invalid worker output") from exc
