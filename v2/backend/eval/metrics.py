@@ -4,24 +4,39 @@ import json
 from pathlib import Path
 from typing import Any
 
-import yaml
+import yaml  # type: ignore[import-untyped]
 
 
 def load_goals(yaml_path: Path) -> list[dict[str, Any]]:
-    data = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
-    return data.get("goals", [])
+    data = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
+    goals = data.get("goals", []) if isinstance(data, dict) else []
+    return list(goals) if isinstance(goals, list) else []
 
 
 def compute_metrics(run_log: dict[str, Any]) -> dict[str, Any]:
-    metrics = run_log.get("metrics", {})
+    raw_metrics = run_log.get("metrics")
+    metrics: dict[str, Any] = raw_metrics if isinstance(raw_metrics, dict) else {}
+    raw_usage = run_log.get("usage")
+    usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
     return {
         "run_id": run_log.get("run_id", "?"),
-        "goal_id": (run_log.get("goal") or {}).get("id", "?"),
-        "steps": metrics.get("steps", 0),
-        "self_corrections": metrics.get("self_corrections", 0),
-        "provider_switches": metrics.get("provider_switches", 0),
+        "goal_id": (run_log.get("goal") or {}).get("id", run_log.get("goal_id", "?")),
+        "steps": metrics.get("steps", run_log.get("steps", 0)),
+        "self_corrections": metrics.get("self_corrections", run_log.get("self_corrections", 0)),
+        "provider_switches": metrics.get(
+            "provider_switches", run_log.get("provider_switches", 0)
+        ),
         "unresolvable_count": metrics.get("unresolvable_count", 0),
-        "completed": run_log.get("final_output") is not None,
+        "completed": run_log.get("status") == "succeeded",
+        "verification": run_log.get("verification", "unverified"),
+        "elapsed_seconds": float(
+            run_log.get("elapsed_seconds") or metrics.get("elapsed_seconds") or 0.0
+        ),
+        "total_tokens": int(usage.get("total_tokens") or metrics.get("tokens_total") or 0),
+        "cost_total_usd": float(
+            usage.get("total_cost_usd") or metrics.get("cost_total_usd") or 0.0
+        ),
+        "has_unknown_cost": bool(usage.get("has_unknown_cost", False)),
     }
 
 

@@ -22,12 +22,15 @@ from backend.tools.test_run import RunTestsTool
 
 
 def build_tools(workspace: Path) -> list[Any]:
+    from backend.execution.worker import ExecutionService
+
+    exec_service = ExecutionService()
     return [
         WriteFileTool(workspace=workspace),
         ReadFileTool(workspace=workspace),
-        RunPythonTool(workspace=workspace),
-        RunTestsTool(workspace=workspace),
-        SpecCheckTool(),
+        RunPythonTool(workspace=workspace, execution_service=exec_service),
+        RunTestsTool(workspace=workspace, execution_service=exec_service),
+        SpecCheckTool(workspace=workspace, execution_service=exec_service),
         FlakyNetTool(),
     ]
 
