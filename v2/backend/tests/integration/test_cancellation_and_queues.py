@@ -23,6 +23,7 @@ from backend.db.store import (
     recover_interrupted_eval_jobs,
     update_eval_job,
 )
+from backend.execution.worker import ExecutionService, SubprocessWorkerBackend
 from backend.llm.contracts import Provider, Reply
 from backend.llm.router import LLMRouter
 from backend.memory.vector_store import VectorStore
@@ -157,6 +158,7 @@ def test_cancel_pipeline_during_planning_backoff_and_escalation(tmp_path: Path) 
     pipe_b = MultiAgentPipeline(
         router=LLMRouter(providers=[_CallableProvider(_backoff_script)]),
         memory=mem_b,
+        execution_service=ExecutionService(isolated_backend=SubprocessWorkerBackend()),
         config={
             "max_retries_per_subtask": 2,
             "max_total_tokens": 50_000,

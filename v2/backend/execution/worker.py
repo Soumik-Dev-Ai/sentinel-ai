@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -458,7 +460,10 @@ class DockerWorkerBackend:
         limits = request.policy.resource_limits
         policy = request.policy.isolation
         spec = RUNTIME_SPECS[manifest.runtime]
-        cname = f"sentinel-w-{manifest.run_id[:16]}-{manifest.attempt_id[:16]}"
+        raw_id = f"{manifest.run_id}-{manifest.attempt_id}"
+        safe_id = re.sub(r"[^A-Za-z0-9_.-]", "-", raw_id)[:32].strip("-.") or "job"
+        suffix = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:8]
+        cname = f"sentinel-w-{safe_id}-{suffix}"
         env = {"PATH": os.environ.get("PATH", "")}
 
         entry = manifest.entry_point or spec.default_entry
