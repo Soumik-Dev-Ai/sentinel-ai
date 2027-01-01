@@ -564,11 +564,14 @@ async def main():
         "stage",
     )
     if stage in ("live", "mixed", "eval-cancel", "baseline"):
+        paid_approval = (env.get("PAID_APPROVAL") or "").strip()
+        paid_limit = (env.get("HARD_LIMIT_USD") or "").strip()
         require(
-            env.get("PAID_APPROVAL") == sha + "/" + stage + "/" + env["GITHUB_RUN_ID"]
+            paid_approval == sha + "/" + stage + "/" + env["GITHUB_RUN_ID"]
             and env.get("GITHUB_RUN_ATTEMPT") == "1"
-            and float(env["HARD_LIMIT_USD"]) > 0
-            and math.isfinite(float(env["HARD_LIMIT_USD"])),
+            and bool(paid_limit)
+            and float(paid_limit) > 0
+            and math.isfinite(float(paid_limit)),
             "paid-approval",
         )
     async with httpx.AsyncClient(timeout=15, trust_env=False, follow_redirects=False) as client:
