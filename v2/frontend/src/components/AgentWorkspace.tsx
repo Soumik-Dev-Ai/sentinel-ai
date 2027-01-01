@@ -398,7 +398,6 @@ export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
 
       {error && (
         <div
-          role="alert"
           className="mb-4 px-6 py-3 rounded-xl text-sm"
           style={{
             background: "hsla(0, 84%, 30%, 0.3)",
