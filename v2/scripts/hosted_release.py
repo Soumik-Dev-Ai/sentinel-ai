@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
+from hosted_authorization import GateError, validate
 from playwright.async_api import async_playwright, expect
 
 UI = "https://sentinel-ai-private.vercel.app"
@@ -40,10 +41,6 @@ report = {
     "samples": samples,
     "windows": [],
 }
-
-
-class GateError(Exception):
-    pass
 
 
 def require(condition, code):
@@ -540,40 +537,9 @@ async def evaluation(cancel):
 
 async def main():
     global client
-    require(
-        env.get("GITHUB_ACTIONS") == "true"
-        and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-        and re.fullmatch("[a-f0-9]{40}", sha)
-        and env.get("APPROVED_SHA") == sha,
-        "approval",
-    )
+    binding = validate(env)
+    require(env.get("REVIEWED_RUN") == binding, "review-binding-mismatch")
     require(all(t and t.strip() == t for t in tokens) and tokens[0] != tokens[1], "credentials")
-    require(
-        stage
-        in (
-            "preflight",
-            "browser",
-            "reference",
-            "reads",
-            "soak",
-            "live",
-            "mixed",
-            "eval-cancel",
-            "baseline",
-        ),
-        "stage",
-    )
-    if stage in ("live", "mixed", "eval-cancel", "baseline"):
-        paid_approval = (env.get("PAID_APPROVAL") or "").strip()
-        paid_limit = (env.get("HARD_LIMIT_USD") or "").strip()
-        require(
-            paid_approval == sha + "/" + stage + "/" + env["GITHUB_RUN_ID"]
-            and env.get("GITHUB_RUN_ATTEMPT") == "1"
-            and bool(paid_limit)
-            and float(paid_limit) > 0
-            and math.isfinite(float(paid_limit)),
-            "paid-approval",
-        )
     async with httpx.AsyncClient(timeout=15, trust_env=False, follow_redirects=False) as client:
         await identity()
         await api(HEALTH)
@@ -626,6 +592,13 @@ if __name__ == "__main__":
         while isinstance(exc, ExceptionGroup):
             exc = exc.exceptions[0]
         report["error"] = str(exc) if isinstance(exc, GateError) else type(exc).__name__
+        import traceback
+
+        report["location"] = [
+            f"{frame.name}:{frame.lineno}"
+            for frame in traceback.extract_tb(exc.__traceback__)
+            if frame.filename == __file__
+        ]
         save()
-        print("Stopped", report["error"])
+        print("Stopped", report["error"], report["location"])
         raise SystemExit(1) from None

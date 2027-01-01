@@ -10,7 +10,7 @@ import os
 import json
 import re
 from pathlib import Path
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent
 DIST_DIR = FRONTEND_DIR / "dist"
@@ -125,13 +125,13 @@ def main() -> None:
             timeout_seconds: 10
           });
         }""")
-        page.wait_for_timeout(120)
+        # Wait for both the batched flush and the virtualized scroll on slower CI hosts.
+        expect(page.get_by_test_id("terminal-scroll")).to_contain_text("FRAG_09999", timeout=5000)
+        expect(page.get_by_text("Confirm edge rounding?")).to_be_visible()
 
         # Verify bounded terminal DOM virtualization (far fewer than 10,000 DOM rows)
         term_children = page.locator('[data-testid="terminal-scroll"] > div').count()
         assert 10 <= term_children < 300, f"Terminal not virtualized cleanly: {term_children}"
-        assert "FRAG_09999" in page.locator('[data-testid="terminal-scroll"]').inner_text()
-        assert page.get_by_text("Confirm edge rounding?").is_visible()
 
         # T52: Complete with canonical Python + nested Rust files -> no duplicate code blocks!
         page.evaluate("""() => {

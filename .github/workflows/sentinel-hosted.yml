@@ -1,4 +1,5 @@
 name: Sentinel V2 hosted acceptance
+run-name: Sentinel V2 hosted ${{ inputs.stage }} on ${{ github.ref_name }}
 on:
   workflow_dispatch:
     inputs:
@@ -8,8 +9,13 @@ on:
         required: true
         default: preflight
         options: [preflight, browser, reference, reads, soak, live, mixed, eval-cancel, baseline]
+      confirm_paid:
+        description: "Paid stages only. I confirmed the provider hard cap and remaining budget for this stage."
+        type: boolean
+        default: false
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: sentinel-v2-hosted
   cancel-in-progress: false
@@ -26,6 +32,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Verify deployment authorization before installing browsers
+        id: authorize
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAGE: ${{ inputs.stage }}
+          CONFIRM_PAID: ${{ inputs.confirm_paid }}
+          APPROVED_SHA: ${{ secrets.SENTINEL_APPROVED_SHA }}
+          HARD_LIMIT_USD: ${{ secrets.SENTINEL_HARD_LIMIT_USD }}
+        run: python v2/scripts/hosted_authorization.py
       - run: python -m pip install playwright==1.56.0 httpx==0.28.1
       - if: inputs.stage == 'browser'
         run: python -m playwright install --with-deps chromium firefox webkit
@@ -37,7 +52,8 @@ jobs:
           APPROVED_SHA: ${{ secrets.SENTINEL_APPROVED_SHA }}
           TOKEN_A: ${{ secrets.SENTINEL_TEST_TOKEN_A }}
           TOKEN_B: ${{ secrets.SENTINEL_TEST_TOKEN_B }}
-          PAID_APPROVAL: ${{ secrets.SENTINEL_PAID_APPROVAL }}
+          CONFIRM_PAID: ${{ inputs.confirm_paid }}
+          REVIEWED_RUN: ${{ steps.authorize.outputs.reviewed_run }}
           HARD_LIMIT_USD: ${{ secrets.SENTINEL_HARD_LIMIT_USD }}
         run: python v2/scripts/hosted_release.py
       - uses: actions/upload-artifact@v4

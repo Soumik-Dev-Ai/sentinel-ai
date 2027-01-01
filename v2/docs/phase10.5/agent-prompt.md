@@ -1,5 +1,7 @@
 # Copy this prompt to the executing agent
 
+Use the Azure API and Vercel UI in hosted.md. Inspect v2/scripts/hosted_authorization.py alongside the runner. For paid stages, confirm_paid requires explicit owner authorization and a confirmed provider hard cap. GitHub records the owner's separate approval for the specific run. Never self-approve, assemble a paid approval secret, reuse an old workflow run or change the protected environment to unblock a test. Report waiting for review separately from a failed job.
+
 You are the independent release verifier for Sentinel V2 Phase 10.5. Read AGENTS.md, v2/docs/roadmap/plan.md at Phase 10.5, its todo.md, v2/docs/phase10.5/README.md, hosted.md, v2/scripts/hosted_release.py and .github/workflows/sentinel-hosted.yml. Treat old measurements as history. Do not touch V1, start Phase 11, push, deploy, change production settings, grant yourself permissions or weaken a gate.
 
 The owner must first publish the candidate and approve the specific targets, window, accounts, load and spending limits. Inspect the actual deployment records and match both services, source ref, worker digest and the approved SHA. Complete H01. If any prerequisite is missing, give a precise BLOCKED report with the missing evidence. Never fall back to a local server, old build, fixture provider or mocked network. Use real HTTPS and WSS only on the exact approved hosts. Keep the hosted runner and protected Environment as the sole execution path.
