@@ -23,6 +23,8 @@ DEFAULT_PRICING_USD_PER_MTok: dict[str, dict[str, float]] = {
     "deepseek-chat": {"input": 0.27, "output": 1.10},
     "deepseek/deepseek-chat": {"input": 0.27, "output": 1.10},
     "llama-3.3-70b-versatile": {"input": 0.59, "output": 0.79},
+    "openai/gpt-oss-120b": {"input": 0.33, "output": 0.71},
+    "command-r-plus-08-2024": {"input": 2.50, "output": 10.00},
     "meta/llama-3.1-70b-instruct": {"input": 0.64, "output": 0.64},
     "local-ollama": {"input": 0.0, "output": 0.0},
     "free": {"input": 0.0, "output": 0.0},
