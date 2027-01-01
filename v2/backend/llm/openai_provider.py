@@ -7,6 +7,7 @@ import inspect
 import json
 import threading
 import time
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
 from backend import config
@@ -15,6 +16,26 @@ from backend.llm.health import ClientKey, credential_fingerprint
 
 if TYPE_CHECKING:
     from backend.llm.health import ProviderClientRegistry
+
+
+def _groq_strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Adapt Pydantic's schema without modifying the application's validation rules."""
+    def visit(node: dict[str, Any]) -> None:
+        node.pop("default", None)
+        if node.get("type") == "object":
+            node["additionalProperties"] = False
+            node["required"] = list(node.get("properties", {}))
+        for key in ("properties", "$defs"):
+            for child in node.get(key, {}).values():
+                visit(child)
+        if isinstance(node.get("items"), dict):
+            visit(node["items"])
+        for child in node.get("anyOf", []):
+            visit(child)
+
+    result = deepcopy(schema)
+    visit(result)
+    return result
 
 
 def _emit_stream_delta(
@@ -382,14 +403,19 @@ class OpenAIProvider(Provider):
         }
         if formatted_tools:
             kwargs["tools"] = formatted_tools
+        groq_structured = self.name == "groq" and bool(response_schema)
         if response_schema:
+            if groq_structured:
+                response_schema = _groq_strict_schema(response_schema)
             kwargs["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {"name": "schema", "schema": response_schema, "strict": True},
             }
         if rem1 is not None:
             kwargs["timeout"] = max(0.05, rem1)
-        if stream_callback is not None:
+        # Groq structured outputs require a non-streamed request. The callback
+        # still receives the completed content through the normal reply path.
+        if stream_callback is not None and not groq_structured:
             kwargs["stream"] = True
             kwargs["stream_options"] = {"include_usage": True}
 

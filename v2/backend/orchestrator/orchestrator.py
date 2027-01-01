@@ -33,25 +33,19 @@ You MUST respond with ONLY a JSON object of this shape (no prose before/after):
       "id": "P1",
       "description": "short description of the approach",
       "steps": ["implement code", "run and verify tests"],
-      "confidence": 0.90,
-      "rationale": "one-line rationale",
-      "risks": []
+      "confidence": 0.90
     },
     {
       "id": "P2",
       "description": "alternate approach",
       "steps": ["implement code", "run and verify tests"],
-      "confidence": 0.80,
-      "rationale": "one-line rationale",
-      "risks": []
+      "confidence": 0.80
     },
     {
       "id": "P3",
       "description": "third approach",
       "steps": ["implement code", "run and verify tests"],
-      "confidence": 0.70,
-      "rationale": "one-line rationale",
-      "risks": []
+      "confidence": 0.70
     }
   ]
 }
@@ -74,7 +68,13 @@ Respond with ONLY a JSON object:
       "id": "S1",
       "desc": "implement and verify solution",
       "agent": "coder",
-      "model_tier": "coding"
+      "model_tier": "coding",
+      "filename": null,
+      "test_mode": false,
+      "test_path": null,
+      "force_rerun": false,
+      "nondeterministic": false,
+      "side_effecting": false
     }}
   ]
 }}

@@ -478,14 +478,16 @@ async def verified(browser, user, barrier=None):
     result = await page.evaluate(SOCKET, [WS, request])
     ended = clock()
     require(len(sockets) == 1 and sockets[0].url == WS and not failures, "browser-socket")
-    require(
-        result["id"] == result["run"]
-        and result["status"] == "succeeded"
-        and result["success"] is True
-        and result["provenance"] == "live"
-        and result["verification"] == "passed",
-        "live-outcome",
-    )
+    require(result["id"] == result["run"], "live-run-id")
+    require(result["provenance"] == "live", "live-provenance")
+    if result["status"] != "succeeded" or result["success"] is not True:
+        usage = result.get("usage") or {}
+        if usage.get("failed_calls") and usage.get("failed_calls") == usage.get("calls"):
+            raise GateError("live-all-provider-calls-failed")
+        if result.get("verification") == "failed":
+            raise GateError("live-verification-failed")
+        raise GateError("live-outcome")
+    require(result["verification"] == "passed", "live-verification-incomplete")
     require(
         any(
             c["kind"] == "stdout_equals"

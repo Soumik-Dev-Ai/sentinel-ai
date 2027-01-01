@@ -2,9 +2,51 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from unittest.mock import MagicMock, patch
 
+from backend.llm.groq_provider import GroqProvider
 from backend.llm.openai_provider import OpenAIProvider
+from backend.orchestrator.schemas import CriticVerdict, PathsResponse, SubtasksResponse
+
+
+def test_groq_structured_requests_are_strict_and_non_streaming() -> None:
+    provider = GroqProvider(api_key="test")
+    client = MagicMock()
+    provider._client = client
+    response = client.chat.completions.create.return_value
+    response.choices[0].message.content = "{}"
+    response.choices[0].message.tool_calls = []
+    response.choices[0].finish_reason = "stop"
+    response.usage.prompt_tokens = 20
+    response.usage.completion_tokens = 2
+    response.usage.total_tokens = 22
+    with patch("backend.config.shared_model", return_value="openai/gpt-oss-120b"):
+        for model in (PathsResponse, SubtasksResponse, CriticVerdict):
+            schema = model.model_json_schema()
+            original = deepcopy(schema)
+            callback = MagicMock()
+            reply = provider.chat(
+                [{"role": "user", "content": "Return JSON"}],
+                response_schema=schema,
+                stream_callback=callback,
+                max_tokens=512,
+            )
+            kwargs = client.chat.completions.create.call_args.kwargs
+            assert schema == original
+            assert "stream" not in kwargs and "stream_options" not in kwargs
+            assert callback.called and reply.usage and reply.usage["total_tokens"] == 22
+            wire = kwargs["response_format"]["json_schema"]
+            assert wire["strict"] is True
+            root = wire["schema"]
+            for node in [root, *root.get("$defs", {}).values()]:
+                assert node["additionalProperties"] is False
+                assert node["required"] == list(node["properties"])
+                assert all("default" not in field for field in node["properties"].values())
+            if model is SubtasksResponse:
+                fields = root["$defs"]["Subtask"]["properties"]
+                assert {"type": "null"} in fields["filename"]["anyOf"]
+    assert client.chat.completions.create.call_count == 3
 
 
 def test_init_no_sdk() -> None:
