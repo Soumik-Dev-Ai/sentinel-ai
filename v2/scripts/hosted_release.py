@@ -428,34 +428,44 @@ async def cancel_ui(browser):
 
 
 # Use the public socket from the deployed page for criteria unavailable in the UI form.
-SOCKET = r"""async ([url,payload]) => new Promise((resolve,reject)=>{
+SOCKET = r"""async ([url,payload]) => new Promise(resolve=>{
  const token=localStorage.getItem("sentinel_token");
  const encoded=btoa(String.fromCharCode(...new TextEncoder().encode(token)))
    .replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
  const s=new WebSocket(url,["sentinel.v2","auth."+encoded]);
  let seq=0,id=null,n=0,first=null,done=false;
  const t=performance.now();
- const fail=()=>{clearTimeout(timer);s.close();reject(Error("socket failure"))};
- const timer=setTimeout(fail,240000);
- s.onopen=()=>{if(s.protocol!=="sentinel.v2") return fail();s.send(JSON.stringify(payload))};
- s.onerror=fail;
- s.onclose=()=>{if(!done) fail()};
+ const fail=code=>{
+   if(done) return;
+   done=true;clearTimeout(timer);s.close();resolve({failure:code});
+ };
+ const timer=setTimeout(()=>fail("timeout"),240000);
+ s.onopen=()=>{
+   if(s.protocol!=="sentinel.v2") return fail("protocol");
+   s.send(JSON.stringify(payload));
+ };
+ s.onerror=()=>fail("transport");
+ s.onclose=()=>fail("closed");
  s.onmessage=e=>{
    try {
      const m=JSON.parse(e.data);
      first??=performance.now()-t;
      id??=m.run_id;
-     if(!id||m.run_id!==id||!Number.isInteger(m.seq)||m.seq<=seq||
-        ["error","needs_human_review","storage_error"].includes(m.type)) return fail();
+     if(m.type==="storage_error") return fail("storage");
+     if(m.type==="error") return fail("server");
+     if(m.type==="needs_human_review") return fail("review");
+     if(!id||m.run_id!==id) return fail("identity");
+     if(!Number.isInteger(m.seq)||m.seq<=seq) return fail("sequence");
      seq=m.seq;n++;
      if(m.type==="completed"){
-       done=true;clearTimeout(timer);s.close();
        const r=m.result;
+       if(!r) return fail("payload");
+       done=true;clearTimeout(timer);s.close();
        resolve({id,n,first,elapsed:performance.now()-t,status:r.status,success:r.success,
          provenance:r.provenance,verification:r.verification,checks:r.verification_report?.checks,
          usage:r.usage,run:r.run_id});
      }
-   } catch {fail()}
+   } catch {fail("payload")}
  };
 })"""
 
@@ -477,6 +487,16 @@ async def verified(browser, user, barrier=None):
     began = clock()
     result = await page.evaluate(SOCKET, [WS, request])
     ended = clock()
+    if "failure" in result:
+        code = result["failure"]
+        require(
+            code in (
+                "timeout", "protocol", "transport", "closed", "storage", "server",
+                "review", "identity", "sequence", "payload",
+            ),
+            "live-socket",
+        )
+        raise GateError("live-socket-" + code)
     require(len(sockets) == 1 and sockets[0].url == WS and not failures, "browser-socket")
     require(result["id"] == result["run"], "live-run-id")
     require(result["provenance"] == "live", "live-provenance")

@@ -170,22 +170,40 @@ def _failure_fingerprint(
     return h.hexdigest()
 
 
-def _public_subtasks(
+def _public_steps(
     steps: list[dict[str, Any]],
+    field: str,
     on_artifacts: Callable[[dict[str, Any]], None] | None = None,
 ) -> list[dict[str, Any]]:
-    """Copy only private outcomes. History must never register superseded artifacts."""
+    """Project executor outcomes without mutating records shared across histories."""
     public = []
     for step in steps:
-        outcome = step.get("outcome")
+        outcome = step.get(field)
         if isinstance(outcome, dict) and "artifact_records" in outcome:
             outcome = dict(outcome)
             records = outcome.pop("artifact_records")
             if records and on_artifacts is not None:
                 on_artifacts(records)
-            step = {**step, "outcome": outcome}
+            step = {**step, field: outcome}
         public.append(step)
     return public
+
+
+def _public_result(
+    result: dict[str, Any],
+    on_artifacts: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Use the same data for persistence, WebSocket delivery and owner inspection."""
+    return {
+        **result,
+        # Only final subtasks may register downloads, never superseded attempts.
+        "subtasks": _public_steps(result.get("subtasks") or [], "outcome", on_artifacts),
+        "attempt_history": _public_steps(result["attempt_history"], "execution"),
+        "path_history": [
+            {**path, "subtasks": _public_steps(path["subtasks"], "outcome")}
+            for path in result["path_history"]
+        ],
+    }
 
 
 class MultiAgentPipeline:
@@ -493,8 +511,7 @@ class MultiAgentPipeline:
         result, verif_report, status, gated_verif, reason = outcome_tuple
 
         # Keep storage handles private, even when a singleflight outcome is shared.
-        public_steps = _public_subtasks(result.get("subtasks") or [], self.on_artifacts)
-        result = {**result, "subtasks": public_steps}
+        result = dict(result)
         usage = self.cost.snapshot()
         result.update(
             schema_version=1,
@@ -507,12 +524,10 @@ class MultiAgentPipeline:
             provenance="live",
             reason=reason,
             attempt_history=self._attempt_history,
-            path_history=[
-                {**path, "subtasks": _public_subtasks(path["subtasks"])}
-                for path in self._path_history
-            ],
+            path_history=self._path_history,
             usage=usage,
         )
+        result = _public_result(result, self.on_artifacts)
 
         try:
             from backend.db.store import insert_run
@@ -525,7 +540,7 @@ class MultiAgentPipeline:
                     elapsed=time.monotonic() - start,
                     tokens=usage["total_tokens"],
                     cost=usage["total_cost_usd"],
-                    steps=len(public_steps),
+                    steps=len(result["subtasks"]),
                     metadata={"result": result},
                     owner_id=owner_id,
                 )

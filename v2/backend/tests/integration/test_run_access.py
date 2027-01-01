@@ -52,21 +52,26 @@ def test_websocket_artifact_history_is_public_and_download_is_owner_only(
     meta = {"artifact_id": "sum42", "path": "sum.txt", "byte_count": 2, "sha256": digest}
     outcome = {"artifact_records": {"sum.txt": record}, "artifacts": {"sum.txt": meta}}
     steps = [{"resolved": True, "outcome": outcome}]
-    saved: list[str] = []
 
     def scripted_run(self: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
         old = {"outcome": {"artifact_records": {"old.txt": previous}}}
+        self._attempt_history = [
+            {"attempt": 1, "stage": "coder"},
+            {"attempt": 1, "stage": "executor", "execution": old["outcome"]},
+            {
+                "attempt": 2, "path_id": "P2", "subtask_id": "S1",
+                "stage": "coder", "execution": outcome,
+            },
+        ]
         self._path_history = [
             {"path_id": "P1", "subtasks": [old]},
             {"path_id": "P2", "subtasks": steps},
         ]
         return {"success": True, "subtasks": steps, "output_artifacts": {"sum.txt": meta}}
 
-    def capture(**kwargs: Any) -> None:
-        saved.append(json.dumps(kwargs["metadata"]))
-
     monkeypatch.setattr(srv.MultiAgentPipeline, "_run", scripted_run)
-    monkeypatch.setattr(srv.db_store, "insert_run", capture)
+    monkeypatch.setattr(srv.db_store, "_DB_PATH", tmp_path / "history.db")
+    monkeypatch.setattr(srv.db_store, "_ensure_turso", lambda: False)
     alice = {"Authorization": f"Bearer {tokens['alice']}"}
     bob = {"Authorization": f"Bearer {tokens['bob']}"}
     with client.websocket_connect("/ws/run", headers=alice) as ws:
@@ -76,16 +81,22 @@ def test_websocket_artifact_history_is_public_and_download_is_owner_only(
             assert event["type"] not in {"storage_error", "error"}
             if event["type"] == "completed":
                 break
-    assert len(saved) == 1
+    saved = srv.db_store.get_run(event["run_id"], owner_id="alice")
+    assert saved is not None
     result = event["result"]
     assert result["status"] == "succeeded"
+    attempts = result["attempt_history"]
+    assert json.loads(saved["metadata"])["result"]["attempt_history"] == attempts
+    assert "execution" not in attempts[0]
+    assert attempts[1]["execution"] == {}
+    assert attempts[2]["execution"] == {"artifacts": {"sum.txt": meta}}
     assert result["path_history"][1]["subtasks"] == result["subtasks"]
     assert result["output_artifacts"]["sum.txt"] == meta
     assert outcome["artifact_records"]["sum.txt"] is record
     base = f"/api/runs/{event['run_id']}"
     detail = client.get(base, headers=alice)
     assert detail.json()["artifacts"] == [meta]
-    for data in (saved[0], json.dumps(event), detail.text):
+    for data in (saved["metadata"], json.dumps(event), detail.text):
         assert "artifact_records" not in data and "storage_path" not in data
         assert private.name not in data
     url = f"{base}/artifacts/sum42"
