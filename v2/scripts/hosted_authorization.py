@@ -7,8 +7,11 @@ import subprocess
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-READ_ONLY = {"preflight", "browser", "reference", "reads", "soak"}
-PAID = {"live", "mixed", "eval-cancel", "baseline"}
+FREE_STEPS = ("preflight", "browser", "reference", "reads", "soak")
+PAID_STEPS = ("live", "mixed", "eval-cancel", "baseline")
+SUITES = {"full-free": FREE_STEPS, "full-rigorous": FREE_STEPS + PAID_STEPS}
+READ_ONLY = {*FREE_STEPS, "full-free"}
+PAID = {*PAID_STEPS, "full-rigorous"}
 
 
 class GateError(Exception):
@@ -21,6 +24,8 @@ def validate(env):
     stage = env.get("STAGE")
     if stage not in READ_ONLY | PAID:
         raise GateError("invalid-stage")
+    if stage in SUITES and env.get("CONFIRM_WINDOW") != "true":
+        raise GateError("confirm_window-required-for-full-suite")
     run = env.get("GITHUB_RUN_ID", "")
     sha = env.get("GITHUB_SHA", "")
     if not re.fullmatch("[0-9]+", run) or not re.fullmatch("[a-f0-9]{40}", sha):

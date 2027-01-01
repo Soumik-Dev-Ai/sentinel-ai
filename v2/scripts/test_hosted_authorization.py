@@ -17,6 +17,7 @@ BASE = {
     "APPROVED_SHA": SHA + "\n",
     "STAGE": "live",
     "CONFIRM_PAID": "true",
+    "CONFIRM_WINDOW": "true",
     "HARD_LIMIT_USD": "1.00",
 }
 REVIEW = {
@@ -27,6 +28,18 @@ REVIEW = {
 
 
 class AuthorizationTests(unittest.TestCase):
+    def test_suite_permissions(self):
+        for stage in ("full-free", "full-rigorous"):
+            with self.assertRaises(GateError):
+                validate({**BASE, "STAGE": stage, "CONFIRM_WINDOW": "false"})
+        for key, value in (
+            ("CONFIRM_PAID", "false"),
+            ("HARD_LIMIT_USD", "0"),
+            ("GITHUB_RUN_ATTEMPT", "2"),
+        ):
+            with self.assertRaises(GateError):
+                validate({**BASE, "STAGE": "full-rigorous", key: value})
+
     def test_read_only_stages(self):
         for stage in READ_ONLY:
             env = {**BASE, "STAGE": stage, "CONFIRM_PAID": "false", "HARD_LIMIT_USD": ""}

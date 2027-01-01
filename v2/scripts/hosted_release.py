@@ -3,19 +3,20 @@
 import asyncio
 import hashlib
 import json
-import math
 import os
 import random
 import re
 import statistics
 import time
+import traceback
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
-from hosted_authorization import GateError, validate
+from hosted_authorization import SUITES, GateError, validate
+from hosted_evidence import benchmark, measured, publish, stats
 from playwright.async_api import async_playwright, expect
 
 UI = "https://sentinel-ai-private.vercel.app"
@@ -25,22 +26,32 @@ STATUS = "/api/evaluations/status?compact=true"
 HISTORY = "/api/history?limit=10"
 HEALTH = "/api/health"
 env = os.environ
-stage = env["STAGE"]
+profile = env["STAGE"]
+plan = SUITES.get(profile, (profile,))
+stage = plan[0]
 sha = env["GITHUB_SHA"]
 tokens = [env["TOKEN_A"], env["TOKEN_B"]]
 clock = time.monotonic
-start = clock()
-samples = []
-report = {
-    "stage": stage,
-    "revision": sha,
-    "started": datetime.now(UTC).isoformat(),
-    "run": env["GITHUB_RUN_ID"],
-    "passed": False,
-    "checks": [],
-    "samples": samples,
-    "windows": [],
-}
+
+
+def begin(name):
+    global stage, start, samples, report
+    require(name in plan, "unauthorized-stage")
+    stage = name
+    start = clock()
+    samples = []
+    report = {
+        "stage": stage,
+        "profile": profile,
+        "revision": sha,
+        "run": env["GITHUB_RUN_ID"],
+        "started": datetime.now(UTC).isoformat(),
+        "passed": False,
+        "checks": [],
+        "samples": samples,
+        "windows": [],
+    }
+    save()
 
 
 def require(condition, code):
@@ -50,7 +61,10 @@ def require(condition, code):
 
 def save():
     report["elapsed_s"] = round(clock() - start, 3)
-    Path("hosted-result.json").write_text(json.dumps(report, indent=2), encoding="utf8")
+    content = json.dumps(report, indent=2)
+    Path("evidence").mkdir(exist_ok=True)
+    Path(f"evidence/{stage}.json").write_text(content, encoding="utf8")
+    Path("hosted-result.json").write_text(content, encoding="utf8")
 
 
 def checkpoint(name):
@@ -68,21 +82,14 @@ class Revision(HTMLParser):
             self.value = fields.get("content")
 
 
-def stats(values):
-    ordered = sorted(values)
-    return {
-        "count": len(values),
-        **{f"p{p}_ms": ordered[math.ceil(len(values) * p / 100) - 1] for p in (50, 95, 99)},
-        "max_ms": ordered[-1],
-    }
-
-
-async def api(path, user=0, *, expected=(200,), body=None, binary=False, label=None):
+async def api(path, user=0, *, expected=(200,), body=None, binary=False, label=None, window=None):
     headers = {"Origin": UI, "Cache-Control": "no-cache"}
     if user is not None:
         headers["Authorization"] = "Bearer " + tokens[user]
     t = clock()
     sample = {"at_s": round(t - start, 3), "route": label or path, "status": 0}
+    if window is not None:
+        sample["window"] = window
     samples.append(sample)
     try:
         if body is not None:
@@ -142,7 +149,7 @@ async def identity():
             "deployment-policy",
         )
     report["worker_ready"] = all(p["worker_ready"] for p in people)
-    if stage not in ("browser", "reads", "soak", "reference"):
+    if profile in SUITES or stage not in ("browser", "reads", "soak", "reference"):
         require(report["worker_ready"], "isolated-worker-unavailable")
     checkpoint("revision-and-policy")
 
@@ -178,14 +185,16 @@ async def load():
     lock = asyncio.Lock()
     next_request = clock()
     routes = [STATUS] * 5 + [HISTORY] * 4 + [HEALTH]
-    for users, seconds in (
-        [(3, 600)] if stage == "soak" else [(1, 30), (2, 45), (4, 60), (6, 90), (2, 30)]
-    ):
+    ramp = [(1, 30), (2, 45), (4, 60), (6, 90), (2, 30)]
+    windows = [(3, 600)] if stage == "soak" else ramp
+    if profile in SUITES:
+        windows = [(3, 300)] * 3 if stage == "soak" else ramp * 3
+    for users, seconds in windows:
         initial = len(samples)
         began = clock()
         end = began + seconds
 
-        async def reader(i, end=end):
+        async def reader(i, end=end, initial=initial):
             nonlocal next_request
             await asyncio.sleep(i * 0.35)
             while clock() < end:
@@ -196,8 +205,13 @@ async def load():
                     await asyncio.sleep(max(0, due - clock()))
                     next_request = clock() + 0.25
                 t = clock()
-                await api(rng.choice(routes), i % 2)
+                await api(rng.choice(routes), i % 2, window=len(report["windows"]) + 1)
                 require(clock() - t <= 5, "slow-read")
+                # Stop early on sustained degradation during the longer windows.
+                if len(samples) - initial >= 30:
+                    recent = [s["ms"] for s in samples[-30:] if "ms" in s]
+                    if len(recent) >= 25:
+                        require(stats(recent)["p95_ms"] <= 1500, "rolling-p95-limit")
                 await asyncio.sleep(rng.uniform(1.5, 4.5))
 
         async with asyncio.TaskGroup() as group:
@@ -281,6 +295,7 @@ async def open_page(browser, user, mobile=False):
 
 
 async def journey(browser, mobile):
+    began = clock()
     page, failures, sockets, polls = await open_page(browser, int(mobile), mobile)
     submit = page.get_by_role("button", name="Start the Process")
     goal = page.get_by_placeholder(re.compile("recursive Fibonacci"))
@@ -305,6 +320,14 @@ async def journey(browser, mobile):
     await asyncio.sleep(7)
     require(len(polls) == count and not failures and not sockets, "idle-leak")
     await page.context.close()
+    report.setdefault("journeys", []).append(
+        [
+            browser.browser_type.name,
+            "390x844" if mobile else "1440x900",
+            report["start_visible_ms"][-1],
+            round(1000 * (clock() - began)),
+        ]
+    )
     checkpoint("mobile" if mobile else "desktop")
 
 
@@ -321,6 +344,48 @@ async def ownership(run, user, status):
     other = await api(HISTORY, 1 - user)
     require(all(r.get("run_id") != run for r in other), "history-leak")
     return row
+
+
+async def form_completion(browser):
+    page, failures, sockets, _ = await open_page(browser, 1)
+    done = asyncio.get_running_loop().create_future()
+
+    def inspect_frame(raw):
+        msg = json.loads(raw)
+        if msg["type"] in ("completed", "error", "needs_human_review", "storage_error"):
+            if done.done():
+                failures.append("extra-terminal")
+            else:
+                done.set_result(msg)
+
+    page.on("websocket", lambda sock: sock.on("framereceived", inspect_frame))
+    await page.get_by_placeholder(re.compile("Optional code")).fill("12 15 18 20 25")
+    await page.get_by_placeholder(re.compile("recursive Fibonacci")).fill(
+        "Run Python to read daily sales from input.txt and print the total and median."
+    )
+    began = clock()
+    await page.get_by_role("button", name="Start the Process").click()
+    event = await asyncio.wait_for(done, 240)
+    result = event.get("result") or {}
+    require(
+        event["type"] == "completed"
+        and result.get("status") == "succeeded"
+        and result.get("success") is True
+        and result.get("provenance") == "live"
+        and result.get("run_id") == event.get("run_id"),
+        "form-result",
+    )
+    await page.get_by_role("button", name="Show the Final Output").click()
+    await expect(page.get_by_text("Final Report", exact=True).first).to_be_visible()
+    elapsed = round(1000 * (clock() - began))
+    await page.get_by_role("button", name="Back to Graph").click()
+    await expect(page.get_by_role("button", name="Show the Final Output")).to_be_visible()
+    require(not failures and len(sockets) == 1 and sockets[0].url == WS, "form-browser")
+    await ownership(event["run_id"], 1, "succeeded")
+    report["form"] = {"elapsed_ms": elapsed, **measured(result["usage"])}
+    await page.context.close()
+    await drain()
+    checkpoint("form-completion")
 
 
 async def cancel_ui(browser):
@@ -395,7 +460,7 @@ SOCKET = r"""async ([url,payload]) => new Promise((resolve,reject)=>{
 })"""
 
 
-async def verified(browser, user):
+async def verified(browser, user, barrier=None):
     page, failures, sockets, _ = await open_page(browser, user)
     answer = "42" if user == 0 else "31"
     request = {
@@ -407,7 +472,11 @@ async def verified(browser, user):
         "outputs": ["sum.txt"],
         "acceptance": ["stdout equals " + answer],
     }
+    if barrier:
+        await asyncio.wait_for(barrier.wait(), timeout=30)
+    began = clock()
     result = await page.evaluate(SOCKET, [WS, request])
+    ended = clock()
     require(len(sockets) == 1 and sockets[0].url == WS and not failures, "browser-socket")
     require(
         result["id"] == result["run"]
@@ -426,25 +495,7 @@ async def verified(browser, user):
         ),
         "stdout-evidence",
     )
-    usage = result["usage"]
-    require(
-        usage["cost_verified"]
-        and not usage["has_unknown_usage"]
-        and not usage["has_unknown_cost"]
-        and usage["estimated_tokens"] == 0
-        and usage["measured_tokens"] > 0
-        and usage["pending_reserved_tokens"] == 0,
-        "billing",
-    )
-    report.setdefault("live", []).append(
-        {
-            "first_ms": result["first"],
-            "elapsed_ms": result["elapsed"],
-            "events": result["n"],
-            "tokens": usage["measured_tokens"],
-            "cost_usd": usage["total_cost_usd"],
-        }
-    )
+    usage = measured(result["usage"])
     row = await ownership(result["id"], user, "succeeded")
     artifact = next(a for a in row["artifacts"] if a["path"] == "sum.txt")
     path = "/api/runs/" + result["id"] + "/artifacts/" + safe_id(artifact["artifact_id"])
@@ -456,6 +507,16 @@ async def verified(browser, user):
         "artifact-integrity",
     )
     await api(path, 1 - user, expected=(403, 404), label="other-file")
+    report.setdefault("live", []).append(
+        {
+            "first_ms": result["first"],
+            "start_offset_ms": round((began - start) * 1000),
+            "end_offset_ms": round((ended - start) * 1000),
+            "elapsed_ms": result["elapsed"],
+            "events": result["n"],
+            **usage,
+        }
+    )
     await page.context.close()
     checkpoint("verified-user-" + str(user))
 
@@ -528,6 +589,7 @@ async def evaluation(cancel):
                 ),
                 "pair-integrity",
             )
+            report["paired"] = benchmark(rows, pairs)
         await drain()
         checkpoint("evaluation-cancel" if cancel else "paired-baseline")
     finally:
@@ -562,43 +624,72 @@ async def main():
                     report.setdefault("engines", []).append([engine.name, browser.version])
                     try:
                         if stage == "browser":
-                            for mobile in (False, True):
-                                await journey(browser, mobile)
+                            for _ in range(3 if profile in SUITES else 1):
+                                for mobile in (False, True):
+                                    await journey(browser, mobile)
                         elif stage == "live":
                             await cancel_ui(browser)
                             await identity()
                             await verified(browser, 0)
+                            if profile == "full-rigorous":
+                                await drain()
+                                await identity()
+                                await form_completion(browser)
                         else:
+                            barrier = asyncio.Barrier(2)
                             async with asyncio.TaskGroup() as group:
                                 for user in (0, 1):
-                                    group.create_task(verified(browser, user))
+                                    group.create_task(verified(browser, user, barrier))
                                 group.create_task(journey(browser, False))
+                            tasks = report["live"]
+                            overlap = min(t["end_offset_ms"] for t in tasks) - max(
+                                t["start_offset_ms"] for t in tasks
+                            )
+                            require(len(tasks) == 2 and overlap > 0, "missing-client-overlap")
+                            report["client_overlap_ms"] = overlap
                     finally:
                         await browser.close()
         elif stage in ("eval-cancel", "baseline"):
             await evaluation(stage == "eval-cancel")
         after = await drain()
         report["counter_delta"] = {k: after[k] - before[k] for k in before}
-        require(report["counter_delta"]["unknown_cost_runs"] == 0, "unknown-cost")
+        delta = report["counter_delta"]
+        require(all(v >= 0 for v in delta.values()), "counter-reset")
+        require(delta["unknown_cost_runs"] == 0, "unknown-cost")
+        for key in ("storage_failures", "provider_degraded", "spend_rejections", "exporter_errors"):
+            require(delta[key] == 0, key)
+        if stage in ("reads", "browser", "reference", "soak", "preflight"):
+            require(delta["runs_started"] == delta["runs_completed"] == 0, "unexpected-work")
         await identity()
         report["passed"] = True
         checkpoint("final-drain-and-revision")
 
 
-if __name__ == "__main__":
+def execute():
+    reports = []
     try:
-        asyncio.run(main())
+        for name in plan:
+            begin(name)
+            reports.append(report)
+            print("Starting", name, flush=True)
+            asyncio.run(main())
     except Exception as exc:
         while isinstance(exc, ExceptionGroup):
             exc = exc.exceptions[0]
+        report["passed"] = False
         report["error"] = str(exc) if isinstance(exc, GateError) else type(exc).__name__
-        import traceback
-
         report["location"] = [
             f"{frame.name}:{frame.lineno}"
             for frame in traceback.extract_tb(exc.__traceback__)
             if frame.filename == __file__
         ]
         save()
-        print("Stopped", report["error"], report["location"])
+        print("Stopped", stage, report["error"], report["location"])
         raise SystemExit(1) from None
+    finally:
+        if reports:
+            publish(reports, plan, profile)
+
+
+if __name__ == "__main__":
+    execute()

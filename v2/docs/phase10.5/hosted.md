@@ -1,5 +1,7 @@
 # Phase 10.5 hosted acceptance
 
+For an autonomous campaign use the [single-dispatch instructions](self-service.md). Select full-free or full-rigorous and review the complete workload once. The instructions below cover individual diagnostic runs. Both paths retain the same protected environment, release checks and provider requirements.
+
 **Hold release and Phase 11.** Prepared on 2026-12-31. No hosted run or deployment is recorded here. Use [the protected workflow](../../../.github/workflows/sentinel-hosted.yml), [Python runner](../../scripts/hosted_release.py), [agent prompt](agent-prompt.md) and [checklist](../roadmap/todo.md#hosted-acceptance). The owner will push and deploy the candidate separately. An older production build cannot qualify.
 
 ## H01 · Freeze and provision
