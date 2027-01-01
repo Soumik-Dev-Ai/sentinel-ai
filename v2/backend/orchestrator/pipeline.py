@@ -170,6 +170,24 @@ def _failure_fingerprint(
     return h.hexdigest()
 
 
+def _public_subtasks(
+    steps: list[dict[str, Any]],
+    on_artifacts: Callable[[dict[str, Any]], None] | None = None,
+) -> list[dict[str, Any]]:
+    """Copy only private outcomes. History must never register superseded artifacts."""
+    public = []
+    for step in steps:
+        outcome = step.get("outcome")
+        if isinstance(outcome, dict) and "artifact_records" in outcome:
+            outcome = dict(outcome)
+            records = outcome.pop("artifact_records")
+            if records and on_artifacts is not None:
+                on_artifacts(records)
+            step = {**step, "outcome": outcome}
+        public.append(step)
+    return public
+
+
 class MultiAgentPipeline:
     """The blocking pipeline the WebSocket server invokes in a worker thread."""
 
@@ -475,16 +493,7 @@ class MultiAgentPipeline:
         result, verif_report, status, gated_verif, reason = outcome_tuple
 
         # Keep storage handles private, even when a singleflight outcome is shared.
-        public_steps = []
-        for sub in result.get("subtasks") or []:
-            outcome = sub.get("outcome")
-            if isinstance(outcome, dict) and "artifact_records" in outcome:
-                outcome = dict(outcome)
-                records = outcome.pop("artifact_records")
-                if records and self.on_artifacts is not None:
-                    self.on_artifacts(records)
-                sub = {**sub, "outcome": outcome}
-            public_steps.append(sub)
+        public_steps = _public_subtasks(result.get("subtasks") or [], self.on_artifacts)
         result = {**result, "subtasks": public_steps}
         usage = self.cost.snapshot()
         result.update(
@@ -498,7 +507,10 @@ class MultiAgentPipeline:
             provenance="live",
             reason=reason,
             attempt_history=self._attempt_history,
-            path_history=self._path_history,
+            path_history=[
+                {**path, "subtasks": _public_subtasks(path["subtasks"])}
+                for path in self._path_history
+            ],
             usage=usage,
         )
 

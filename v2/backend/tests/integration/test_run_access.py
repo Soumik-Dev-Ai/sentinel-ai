@@ -1,6 +1,8 @@
 """Integration tests for T18: auth, origins, quotas, run/artifact ownership, and redaction."""
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +37,60 @@ def _setup_secure_app(
         "expired": mint_signed_token("alice", secret, role="user", ttl_seconds=-10),
     }
     return TestClient(srv.app), tokens
+
+
+def test_websocket_artifact_history_is_public_and_download_is_owner_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise real persistence serialization and the terminal WebSocket frame."""
+    client, tokens = _setup_secure_app(tmp_path, monkeypatch)
+    private = tmp_path / "private-storage.txt"
+    private.write_bytes(b"42")
+    digest = hashlib.sha256(b"42").hexdigest()
+    record = ArtifactRecord("sum42", "sum.txt", 2, digest, private)
+    previous = ArtifactRecord("earlier", "old.txt", 2, digest, private)
+    meta = {"artifact_id": "sum42", "path": "sum.txt", "byte_count": 2, "sha256": digest}
+    outcome = {"artifact_records": {"sum.txt": record}, "artifacts": {"sum.txt": meta}}
+    steps = [{"resolved": True, "outcome": outcome}]
+    saved: list[str] = []
+
+    def scripted_run(self: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        old = {"outcome": {"artifact_records": {"old.txt": previous}}}
+        self._path_history = [
+            {"path_id": "P1", "subtasks": [old]},
+            {"path_id": "P2", "subtasks": steps},
+        ]
+        return {"success": True, "subtasks": steps, "output_artifacts": {"sum.txt": meta}}
+
+    def capture(**kwargs: Any) -> None:
+        saved.append(json.dumps(kwargs["metadata"]))
+
+    monkeypatch.setattr(srv.MultiAgentPipeline, "_run", scripted_run)
+    monkeypatch.setattr(srv.db_store, "insert_run", capture)
+    alice = {"Authorization": f"Bearer {tokens['alice']}"}
+    bob = {"Authorization": f"Bearer {tokens['bob']}"}
+    with client.websocket_connect("/ws/run", headers=alice) as ws:
+        ws.send_json({"type": "start", "mode": "multi", "goal": "sum"})
+        while True:
+            event = ws.receive_json()
+            assert event["type"] not in {"storage_error", "error"}
+            if event["type"] == "completed":
+                break
+    assert len(saved) == 1
+    result = event["result"]
+    assert result["status"] == "succeeded"
+    assert result["path_history"][1]["subtasks"] == result["subtasks"]
+    assert result["output_artifacts"]["sum.txt"] == meta
+    assert outcome["artifact_records"]["sum.txt"] is record
+    base = f"/api/runs/{event['run_id']}"
+    detail = client.get(base, headers=alice)
+    assert detail.json()["artifacts"] == [meta]
+    for data in (saved[0], json.dumps(event), detail.text):
+        assert "artifact_records" not in data and "storage_path" not in data
+        assert private.name not in data
+    url = f"{base}/artifacts/sum42"
+    assert client.get(url, headers=alice).content == b"42"
+    assert client.get(url, headers=bob).status_code == 403
 
 
 def test_http_auth_ownership_artifacts_escalation_cancel_and_eval_isolation(

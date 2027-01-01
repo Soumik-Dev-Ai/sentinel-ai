@@ -691,7 +691,16 @@ async def ws_run(websocket: WebSocket) -> None:
                 for ev in batch:
                     try:
                         await websocket.send_json(ev)
+                    except (TypeError, ValueError):
+                        stop_work()
+                        with suppress(WebSocketDisconnect, RuntimeError):
+                            await websocket.send_json(
+                                {"type": "error", "message": "Event serialization failed"}
+                            )
+                            await websocket.close(code=1011)
+                        return
                     except (WebSocketDisconnect, RuntimeError):
+                        stop_work()
                         return
                     if ev.get("type") == "completed":
                         sent_completed = True
@@ -761,6 +770,8 @@ async def ws_run(websocket: WebSocket) -> None:
         done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for t in pending:
             t.cancel()
+        for t in done:
+            t.result()
     except WebSocketDisconnect:
         pass
     finally:
