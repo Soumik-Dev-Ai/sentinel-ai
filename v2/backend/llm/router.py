@@ -19,6 +19,7 @@ from backend.llm.health import (
     ProviderErrorInfo,
     classify_provider_error,
 )
+from backend.llm.pacing import request_size, shared_groq
 
 
 def _sanitize(msg: str) -> str:
@@ -255,6 +256,27 @@ class LLMRouter:
             if cancel_event is not None and cancel_event.is_set():
                 raise RuntimeError("Cancelled before provider call")
 
+            provider_inst: Provider = p["provider"]
+            if not getattr(provider_inst, "is_configured", True):
+                self._client_registry.note_skipped_unconfigured()
+                continue
+            # Wait outside the SDK timeout, circuit slot and spend reservation. All
+            # tiers and evaluation routers draw on the same deployed Groq quota.
+            debit = 0
+            if provider_inst.name == "groq" and config.SHARED_DEPLOYMENT:
+                allowance = 65.0
+                if overall_deadline is not None:
+                    allowance = min(allowance, overall_deadline - self._clock())
+                try:
+                    debit = shared_groq.acquire(
+                        request_size(messages, tools, response_schema),
+                        cancel_event,
+                        time.monotonic() + allowance,
+                    )
+                except TimeoutError:
+                    error_chain.append("groq skipped: insufficient quota before deadline")
+                    continue
+
             now_c = self._clock()
             if overall_deadline is not None:
                 rem_call = overall_deadline - now_c
@@ -264,11 +286,6 @@ class LLMRouter:
             else:
                 per_attempt_cap = self._provider_timeout
             attempt_deadline = now_c + per_attempt_cap
-
-            provider_inst: Provider = p["provider"]
-            if not getattr(provider_inst, "is_configured", True):
-                self._client_registry.note_skipped_unconfigured()
-                continue
 
             scope = self._scope_for(provider_inst)
             allowed, skip_reason = self._circuit_registry.allow_request(scope)
@@ -377,6 +394,8 @@ class LLMRouter:
                         break
 
                 attempt_active.clear()
+                if debit:
+                    shared_groq.settle(debit, reply.usage or {})
                 self._circuit_registry.release_success(scope)
                 released_slot = True
                 p["usage_count"] = int(p.get("usage_count", 0)) + 1
@@ -414,6 +433,8 @@ class LLMRouter:
             except Exception as exc:
                 attempt_active.clear()
                 err_info = classify_provider_error(exc)
+                if debit and err_info.category == "rate_limit":
+                    shared_groq.backoff(err_info.retry_after_s or 60.0)
                 if not released_slot:
                     self._circuit_registry.release_failure(scope, err_info)
                     released_slot = True

@@ -140,7 +140,13 @@ def publish(reports, plan, profile, directory=Path("evidence")):
         r["passed"] and r["revision"] == first["revision"] and r["run"] == first["run"]
         for r in reports
     )
-    metrics = workload(reports) if complete else {}
+    # Keep complete, same-run traffic windows when a later paid stage fails.
+    measured_stages = [
+        r for r in reports
+        if r["passed"] and r["stage"] in ("reads", "soak")
+        and r["run"] == first["run"] and r["revision"] == first["revision"]
+    ]
+    metrics = workload(measured_stages)
     run_url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{first['run']}"
     lines = [
         f"# Sentinel V2 · {profile} · {'PASS' if complete else 'INCOMPLETE'}",
@@ -161,6 +167,12 @@ def publish(reports, plan, profile, directory=Path("evidence")):
         name = r["stage"]
         if r.get("error"):
             lines.append(f"- Stopped in {name} ({r['error']}). See the stage JSON.")
+        for diagnostic in r.get("incomplete_usage", []):
+            lines.append(
+                f"- {name} measured {diagnostic['measured_tokens']} tokens across metered "
+                f"calls only. {diagnostic['unknown_usage_calls']} calls lacked usage. "
+                "Total usage and cost are unverified."
+            )
         if r.get("journeys"):
             times = stats([j[2] for j in r["journeys"]])
             lines.append(f"- Start visible p50 {times['p50_ms']} ms, p95 {times['p95_ms']} ms.")
@@ -230,7 +242,7 @@ def publish(reports, plan, profile, directory=Path("evidence")):
     if metrics:
         lines += [
             "",
-            "## Pooled read latency",
+            "## Pooled read latency" if complete else "## Read latency from passed stages only",
             "",
             "| Endpoint | N | p50 ms | p95 ms | p99 ms | Max ms |",
             "|---|---:|---:|---:|---:|---:|",

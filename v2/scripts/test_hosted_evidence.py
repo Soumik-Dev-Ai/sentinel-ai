@@ -97,6 +97,26 @@ class EvidenceTests(unittest.TestCase):
             workload([report])
 
     @patch.dict(os.environ, {"GITHUB_REPOSITORY": "owner/repo", "GITHUB_STEP_SUMMARY": ""})
+    def test_late_failure_preserves_validated_read_samples_only(self):
+        r = {
+            "stage": "reads", "run": "1", "revision": "sha", "started": "now",
+            "passed": True, "elapsed_s": 3,
+            "samples": [{"status": 200, "route": "read", "window": 1, "ms": 23}],
+            "windows": [{"overall": stats([23]), "users": 1, "seconds": 1, "achieved_rps": 1}],
+        }
+        stopped = {
+            **r, "stage": "live", "passed": False, "error": "incomplete-usage",
+            "windows": [], "samples": [],
+        }
+        with TemporaryDirectory() as folder:
+            path = Path(folder)
+            publish([r, stopped], ("reads", "live"), "sample", path)
+            summary = json.loads((path / "summary.json").read_text())
+            self.assertFalse(summary["passed"])
+            self.assertEqual(summary["read_metrics"]["all"]["count"], 1)
+            self.assertNotIn("Candidate", (path / "REPORT.md").read_text(encoding="utf8"))
+
+    @patch.dict(os.environ, {"GITHUB_REPOSITORY": "owner/repo", "GITHUB_STEP_SUMMARY": ""})
     def test_partial_report_has_no_claim(self):
         r = {
             "stage": "browser",

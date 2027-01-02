@@ -469,6 +469,7 @@ class CostTracker:
                 "budget_exhausted": exhausted,
                 "budget_reason": reason,
                 "calls": len(self._records),
+                "models": sorted({r.model for r in self._records if not r.failed and r.model}),
             }
 
     @property

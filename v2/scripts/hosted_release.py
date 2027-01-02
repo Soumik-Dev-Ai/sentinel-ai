@@ -346,6 +346,18 @@ async def ownership(run, user, status):
     return row
 
 
+def verified_usage(usage):
+    try:
+        return measured(usage)
+    except GateError:
+        report.setdefault("incomplete_usage", []).append({
+            k: usage.get(k) if type(usage.get(k)) is int else None
+            for k in ("measured_tokens", "unknown_usage_calls", "unknown_cost_calls",
+                      "failed_calls", "calls")
+        })
+        raise
+
+
 async def form_completion(browser):
     page, failures, sockets, _ = await open_page(browser, 1)
     done = asyncio.get_running_loop().create_future()
@@ -382,7 +394,7 @@ async def form_completion(browser):
     await expect(page.get_by_role("button", name="Show the Final Output")).to_be_visible()
     require(not failures and len(sockets) == 1 and sockets[0].url == WS, "form-browser")
     await ownership(event["run_id"], 1, "succeeded")
-    report["form"] = {"elapsed_ms": elapsed, **measured(result["usage"])}
+    report["form"] = {"elapsed_ms": elapsed, **verified_usage(result["usage"])}
     await page.context.close()
     await drain()
     checkpoint("form-completion")
@@ -517,7 +529,7 @@ async def verified(browser, user, barrier=None):
         ),
         "stdout-evidence",
     )
-    usage = measured(result["usage"])
+    usage = verified_usage(result["usage"])
     row = await ownership(result["id"], user, "succeeded")
     artifact = next(a for a in row["artifacts"] if a["path"] == "sum.txt")
     path = "/api/runs/" + result["id"] + "/artifacts/" + safe_id(artifact["artifact_id"])
@@ -570,9 +582,18 @@ async def evaluation(cancel):
                 (await api(path, body={}, label="cancel"))["status"] == "cancelling", "eval-cancel"
             )
         async with asyncio.timeout(60 if cancel else 2100):
+            progress = -1
             while True:
                 state = await api(STATUS)
                 require(state["job_id"] == job_id, "eval-identity")
+                if (
+                    not cancel and type(state.get("progress")) is int
+                    and state["progress"] > progress
+                ):
+                    progress = state["progress"]
+                    report["evaluation_progress"] = progress
+                    save()
+                    print("Evaluation progress", progress, flush=True)
                 if not state["running"]:
                     finished = True
                     break
