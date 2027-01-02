@@ -17,6 +17,7 @@ from backend.llm.router import LLMRouter
 from backend.memory.solution_cache import SolutionCache
 from backend.memory.vector_store import VectorStore
 from backend.orchestrator.base import EventBus
+from backend.orchestrator.escalation import EscalationManager
 from backend.orchestrator.orchestrator import EXEC_PLAN_PROMPT, classify_task_complexity
 from backend.orchestrator.pipeline import MultiAgentPipeline
 
@@ -785,3 +786,80 @@ def test_safe_overlapped_review_schedule_timing_and_discard(tmp_path: Path) -> N
     )
     assert unsafe_res["status"] == "failed"
     assert unsafe_res["metrics"]["worker_invocations"] == 0
+
+
+def test_mixed_draft_safety_and_recovery(tmp_path: Path) -> None:
+    """Only an independently approved, safe revision can create the sum artifact."""
+    unsafe = "import subprocess\nsubprocess.run(['echo', 'self-test'])\n"
+    safe = (
+        "from pathlib import Path\n"
+        "a, b = map(int, Path('input.txt').read_text().split())\n"
+        "Path('sum.txt').write_text(str(a + b))\nprint(a + b)\n"
+    )
+    def exercise(scenario: str) -> None:
+        drafts = iter([unsafe, safe] if scenario == "recover" else [
+            safe + "print('Verification passed.')\n", unsafe,
+        ])
+        prompts: list[dict[str, Any]] = []
+        reviews: list[str] = []
+
+        def respond(messages: list[dict[str, Any]]) -> Reply:
+            system = messages[0]["content"]
+            data = json.loads(messages[1]["content"])
+            payload: dict[str, Any]
+            if "ORCHESTRATOR" in system:
+                payload = {"paths": [
+                    {"id": "P1", "description": "sum", "steps": ["add"], "confidence": 0.9}
+                ]}
+            elif "CHOSEN APPROACH" in system:
+                payload = {"subtasks": [
+                    {"id": "S1", "agent": "coder", "desc": "implement and verify solution"}
+                ]}
+            elif "CODER" in system:
+                prompts.append(data)
+                payload = {"filename": "main.py", "code": next(drafts)}
+            else:
+                reviews.append(data["code"])
+                if scenario == "recover":
+                    return _ok_critic()
+                payload = {
+                    "correctness": 6, "edge_cases": 6, "acceptance": 6, "readability": 6,
+                    "total": 60, "passes": False, "verdict": "REJECT",
+                    "issues": ["Extra stdout"], "fix_suggestions": ["Separate verification"],
+                }
+            usage = {"input_tokens": 10, "output_tokens": 10}
+            return Reply(json.dumps(payload), None, "stop", usage)
+
+        ws = tmp_path / scenario
+        ws.mkdir()
+        router = LLMRouter(providers=[_ScriptedRouterProvider(respond)])
+        pipe = _pipe_cfg(tmp_path, scenario, router, human_review_enabled=True)
+        pipe.escalation = EscalationManager(timeout_seconds=0.05)
+        events: list[str] = []
+        pipe.bus.subscribe(lambda e: events.append(e.type))
+        try:
+            result = pipe.run(
+                goal="Read two integers from input.txt, print their sum and write it to sum.txt.",
+                acceptance=["stdout equals 31"], input_text="11 20", outputs=["sum.txt"],
+                workspace=ws,
+            )
+        finally:
+            router.close()
+        assert len(prompts) == 2
+        assert len(reviews) == 1 and unsafe not in reviews
+        assert "subprocess" not in (ws / "main.py").read_text()
+        assert events.count("code_written") == 1
+        if scenario == "recover":
+            assert prompts[1]["recent_failures"][-1]["kind"] == "safety_violation"
+            assert result["verification"] == "passed"
+            assert "sum.txt" in result["output_artifacts"]
+            assert result["metrics"]["worker_invocations"] == 1
+            assert "needs_human_review" not in events
+        else:
+            assert events.count("needs_human_review") == 1
+            assert result["attempt_history"][1]["coder"]["reason"] == "safety_violation"
+            assert not result["success"]
+            assert result["metrics"]["worker_invocations"] == 0
+
+    exercise("recover")
+    exercise("review")

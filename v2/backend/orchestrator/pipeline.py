@@ -1222,6 +1222,23 @@ class MultiAgentPipeline:
                     "ok": coder_outcome.get("ok"),
                     "reason": coder_outcome.get("reason"),
                 }
+                if coder_outcome.get("reason") == "safety_violation":
+                    violations = coder_outcome["violations"]
+                    self._attempt_history[-1]["coder"]["violations"] = violations
+                    prior_failures.append(
+                        {
+                            "kind": "safety_violation",
+                            "issues": [v["description"] for v in violations],
+                            "stderr": "Draft rejected by safety policy before writing.",
+                            "suggestion": (
+                                "Remove the prohibited behavior entirely. Implement only the "
+                                "requested computation in process. The platform verifies results."
+                            ),
+                        }
+                    )
+                    self.escalation.record_attempt(subtask_id, confidence=0.1)
+                    self._maybe_escalate(ctx, subtask_id, subtask_desc, prior_failures)
+                    continue
                 if not coder_outcome.get("ok"):
                     prior_failures.append(
                         {
@@ -1276,9 +1293,12 @@ class MultiAgentPipeline:
                 skip_critic = bool(subtask.get("skip_critic_first_pass", False)) and attempt == 1
                 schedule = str(ctx.scratch.get("review_schedule") or "sequential")
                 pol = ctx.scratch.get("execution_policy") or _cfg_mod.default_execution_policy()
-                overlap_ok, pre_violations = self._check_overlap_eligibility(
-                    code=code, policy=pol, subtask=subtask
-                )
+                overlap_ok = False
+                pre_violations: list[Any] = []
+                if schedule == "overlapped":
+                    overlap_ok, pre_violations = self._check_overlap_eligibility(
+                        code=code, policy=pol, subtask=subtask
+                    )
                 critic_node = f"{subtask_id}_critic_{attempt}"
                 exec_node = f"{subtask_id}_exec_{attempt}"
                 declared_outs = subtask.get("outputs") or ctx.scratch.get("declared_outputs")

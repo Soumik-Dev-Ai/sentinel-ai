@@ -51,6 +51,9 @@ You MUST respond with ONLY a JSON object of this shape (no prose before/after):
 }
 
 Rules:
+- Describe the actual transformation, inputs and outputs in each path.
+- The platform runs the code and verifies acceptance externally. Do not plan a
+  self-test or test harness unless the user explicitly requests tests.
 - Keep descriptions and steps brief (1-2 sentences each) to conserve tokens.
 - Confidence reflects predicted probability of success (0.0 to 1.0).
 - Order by confidence descending.
@@ -66,7 +69,7 @@ Respond with ONLY a JSON object:
   "subtasks": [
     {{
       "id": "S1",
-      "desc": "implement and verify solution",
+      "desc": "<specific operation, input source and required output>",
       "agent": "coder",
       "model_tier": "coding",
       "filename": null,
@@ -81,7 +84,10 @@ Respond with ONLY a JSON object:
 
 Rules:
 - IDs must be S1, S2, S3, ... in execution order.
-- Each `coder` subtask owns writing its code AND sequential Critic review + Executor run.
+- The coder writes one file. The platform handles sequential Critic review,
+  execution and verification. Keep those platform actions out of the description.
+  Describe the computation and required outputs instead of copying the example.
+  Do not ask the solution to invoke itself or generate verification code.
   Do NOT emit separate `critic` or trailing `executor` subtasks for the same file.
 - `model_tier` MUST be selected based on complexity:
    * `strategic` - High intelligence (system architecture, distributed systems, high ambiguity)

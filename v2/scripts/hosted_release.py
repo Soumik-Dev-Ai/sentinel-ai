@@ -470,7 +470,11 @@ SOCKET = r"""async ([url,payload]) => new Promise(resolve=>{
      id??=m.run_id;
      if(m.type==="storage_error") return fail("storage");
      if(m.type==="error") return fail("server");
-     if(m.type==="needs_human_review") return fail("review");
+     if(m.type==="needs_human_review"){
+       const failures=m.context_summary?.prior_failures;
+       const blocked=Array.isArray(failures)&&failures.some(f=>f?.kind==="safety_violation");
+       return fail(blocked?"review-safety":"review");
+     }
      if(!id||m.run_id!==id) return fail("identity");
      if(!Number.isInteger(m.seq)||m.seq<=seq) return fail("sequence");
      seq=m.seq;n++;
@@ -509,7 +513,7 @@ async def verified(browser, user, barrier=None):
         require(
             code in (
                 "timeout", "protocol", "transport", "closed", "storage", "server",
-                "review", "identity", "sequence", "payload",
+                "review", "review-safety", "identity", "sequence", "payload",
             ),
             "live-socket",
         )

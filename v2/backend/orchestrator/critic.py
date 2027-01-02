@@ -26,26 +26,22 @@ You receive:
 - The latest code submission (filename + full content).
 - (Optional) prior critique history if this is a re-review.
 
-Output ONLY this JSON object:
-
-{{
-  "correctness": 0-10,
-  "edge_cases": 0-10,
-  "acceptance": 0-10,
-  "readability": 0-10,
-  "total": 0-100,
-  "passes": true|false,
-  "issues": ["specific issue 1", "..."],
-  "fix_suggestions": ["specific actionable suggestion 1", "..."],
-  "verdict": "ACCEPT"|"REJECT"
-}}
+Return ONLY a JSON object. Include integer scores correctness, edge_cases,
+acceptance and readability (0 to 10 each), an integer total (0 to 100),
+a boolean passes, verdict ("ACCEPT" or "REJECT" consistent with passes),
+and arrays of strings issues and fix_suggestions. Use empty arrays if appropriate.
 
 Rules:
 - Be strict but fair. Issues should be specific enough that the coder can act on them.
-- Picklines, silent failure, off-by-one, recursion blow-up, type confusion are all -ve.
+- Check for silent failure, off-by-one errors, runaway recursion and type confusion.
 - For C/C++: verify pointer checks, buffer bounds, header completeness, and memory leaks.
 - A passing score requires `total >= 80`.
 - Do NOT suggest changes that contradict the goal.
+- The platform verifies outputs externally. If a solution adds unrequested tests,
+  verification flags, sample inputs or extra prints, suggest deleting them. Never
+  propose a subprocess, shell command, self-invocation or alternate verification mode.
+- Judge the input contract the user specified. If tests are explicitly requested,
+  require in-process tests. Reject hard-coded answers and changes to supplied inputs.
 - Evaluate whether code satisfies the current `subtask` (later subtasks handle extra files).
 - If the `subtask` explicitly asks for a broken function (to test error recovery), ACCEPT it.
 """
