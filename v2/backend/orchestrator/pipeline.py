@@ -1348,8 +1348,6 @@ class MultiAgentPipeline:
                         node_id=exec_node,
                         attempt_id=self.bus.attempt_id,
                     )
-                if recovery_task and exec_outcome.get("exit_code") not in (None, 0):
-                    observed_failure = True
                 elif schedule == "overlapped" and any(
                     v.severity == "critical" for v in pre_violations
                 ):
@@ -1474,6 +1472,8 @@ class MultiAgentPipeline:
                     )
                 ctx.scratch["last_execution"] = exec_outcome
                 self._attempt_history[-1]["execution"] = exec_outcome
+                if recovery_task and exec_outcome.get("exit_code") not in (None, 0):
+                    observed_failure = True
                 boolean_success = bool(exec_outcome.get("ok") and exec_outcome.get("success"))
 
                 spec = ctx.scratch.get("acceptance_spec")

@@ -77,6 +77,48 @@ def _pipe_cfg(tmp_path: Path, name: str, router: LLMRouter, **cfg: Any) -> Multi
     )
 
 
+def test_paired_recovery_uses_one_review_per_draft_and_no_replanning(tmp_path: Path) -> None:
+    drafts: list[str] = []
+    reviews: list[str] = []
+
+    def respond(messages: list[dict[str, Any]]) -> Reply:
+        payload = json.loads(messages[1]["content"])
+        if "CRITIC" in messages[0]["content"]:
+            reviews.append(payload["subtask"])
+            return _ok_critic()
+        drafts.append(payload["subtask"])
+        code = "print('ok'" if len(drafts) == 1 else "print('ok')"
+        return Reply(
+            thought=json.dumps({"filename": "main.py", "code": code, "rationale": "exercise"}),
+            action=None,
+            finish_reason="stop",
+            usage={"input_tokens": 10, "output_tokens": 10},
+        )
+
+    for arm in ("OFF", "ON"):
+        drafts.clear()
+        reviews.clear()
+        router = LLMRouter(providers=[_ScriptedRouterProvider(respond)])
+        try:
+            pipe = _pipe_cfg(
+                tmp_path, arm, router, eval_protocol="paired-single-task-v1", eval_arm=arm,
+                eval_recovery_task=True, self_correction_enabled=arm == "ON",
+                human_review_enabled=False, complexity_routing_enabled=True,
+            )
+            goal = "Produce a syntax error and then fix it to print ok."
+            result = pipe.run(
+                goal=goal, acceptance=["stdout equals ok"], workspace=tmp_path / arm
+            )
+            assert drafts == reviews
+            assert drafts[0] == goal
+            assert result["metrics"]["calls"] == (4 if arm == "ON" else 2)
+            assert result["verification"] == ("passed" if arm == "ON" else "failed")
+            if arm == "ON":
+                assert "Repair the observed failure" in drafts[1]
+        finally:
+            router.close()
+
+
 def test_execution_dedup_planner_alignment_and_explicit_rerun(tmp_path: Path) -> None:
     """T45: Planner matches behavior; unchanged work runs once; changed input or force reruns."""
     assert '"agent": "executor"' not in EXEC_PLAN_PROMPT
