@@ -264,7 +264,7 @@ class LLMRouter:
             # tiers and evaluation routers draw on the same deployed Groq quota.
             debit = 0
             if provider_inst.name == "groq" and config.SHARED_DEPLOYMENT:
-                allowance = 65.0
+                allowance = 125.0
                 if overall_deadline is not None:
                     allowance = min(allowance, overall_deadline - self._clock())
                 try:
@@ -428,6 +428,7 @@ class LLMRouter:
                         "from": provider_inst.name,
                         "to": "next",
                         "reason": last_error,
+                        "category": "timeout",
                     }
                 )
             except Exception as exc:
@@ -452,6 +453,7 @@ class LLMRouter:
                         "from": provider_inst.name,
                         "to": "next",
                         "reason": last_error,
+                        "category": err_info.category,
                     }
                 )
 

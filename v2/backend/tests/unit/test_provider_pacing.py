@@ -38,6 +38,18 @@ def test_retry_after_and_cancellation() -> None:
         pacer.acquire(100, cancel, None)
 
 
+def test_rolling_minute_still_applies_after_bucket_refills() -> None:
+    now = [0.0]
+    pacer = TokenPacer(7200, 9, clock=lambda: now[0])
+    charge = pacer.acquire(6000, None, 1)
+    pacer.settle(charge, {"usage_provenance": "measured", "total_tokens": 5900})
+    now[0] = 50.0
+    with pytest.raises(TimeoutError):
+        pacer.acquire(5200, None, 59)
+    now[0] = 60.0
+    assert pacer.acquire(5200, None, 61) == 5200
+
+
 def test_router_shares_admission_across_tiers(monkeypatch: pytest.MonkeyPatch) -> None:
     pacer = Mock()
     pacer.acquire.return_value = 4500

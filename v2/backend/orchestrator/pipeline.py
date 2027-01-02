@@ -1924,6 +1924,12 @@ class MultiAgentPipeline:
             "budget_remaining_usd": snap["budget_remaining_usd"],
             "per_agent": per_agent,
             "provider_switches": run_sw or len(self.router.provider_events),
+            "provider_failures": [
+                event["category"] for event in ctx.scratch.get("provider_events", [])
+                if event.get("category") in {
+                    "timeout", "rate_limit", "auth_permanent", "bad_request", "transient"
+                }
+            ],
             "memory_entries": self.memory.count(),
             "planning_calls": int((per_agent.get("orchestrator") or {}).get("calls", 0)),
             "generation_calls": int((per_agent.get("coder") or {}).get("calls", 0)),

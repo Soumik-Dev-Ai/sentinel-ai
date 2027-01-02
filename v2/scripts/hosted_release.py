@@ -346,7 +346,7 @@ async def ownership(run, user, status):
     return row
 
 
-def verified_usage(usage):
+def verified_usage(usage, failures):
     try:
         return measured(usage)
     except GateError:
@@ -355,6 +355,10 @@ def verified_usage(usage):
             for k in ("measured_tokens", "unknown_usage_calls", "unknown_cost_calls",
                       "failed_calls", "calls")
         })
+        report["incomplete_usage"][-1]["provider_failures"] = [
+            code for code in (failures or [])
+            if code in ("timeout", "rate_limit", "auth_permanent", "bad_request", "transient")
+        ]
         raise
 
 
@@ -394,7 +398,8 @@ async def form_completion(browser):
     await expect(page.get_by_role("button", name="Show the Final Output")).to_be_visible()
     require(not failures and len(sockets) == 1 and sockets[0].url == WS, "form-browser")
     await ownership(event["run_id"], 1, "succeeded")
-    report["form"] = {"elapsed_ms": elapsed, **verified_usage(result["usage"])}
+    usage = verified_usage(result["usage"], (result.get("metrics") or {}).get("provider_failures"))
+    report["form"] = {"elapsed_ms": elapsed, **usage}
     await page.context.close()
     await drain()
     checkpoint("form-completion")
@@ -475,7 +480,7 @@ SOCKET = r"""async ([url,payload]) => new Promise(resolve=>{
        done=true;clearTimeout(timer);s.close();
        resolve({id,n,first,elapsed:performance.now()-t,status:r.status,success:r.success,
          provenance:r.provenance,verification:r.verification,checks:r.verification_report?.checks,
-         usage:r.usage,run:r.run_id});
+         usage:r.usage,run:r.run_id,providerFailures:r.metrics?.provider_failures});
      }
    } catch {fail("payload")}
  };
@@ -529,7 +534,7 @@ async def verified(browser, user, barrier=None):
         ),
         "stdout-evidence",
     )
-    usage = verified_usage(result["usage"])
+    usage = verified_usage(result["usage"], result.get("providerFailures"))
     row = await ownership(result["id"], user, "succeeded")
     artifact = next(a for a in row["artifacts"] if a["path"] == "sum.txt")
     path = "/api/runs/" + result["id"] + "/artifacts/" + safe_id(artifact["artifact_id"])
@@ -712,6 +717,10 @@ def execute():
     reports = []
     try:
         for name in plan:
+            if profile == "full-rigorous" and name in ("mixed", "eval-cancel", "baseline"):
+                # Isolate provider windows between scenarios, outside measured task times.
+                print("Waiting 61 seconds before", name, flush=True)
+                time.sleep(61)
             begin(name)
             reports.append(report)
             print("Starting", name, flush=True)
