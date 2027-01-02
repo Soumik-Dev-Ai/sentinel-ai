@@ -16,6 +16,7 @@ from tempfile import mkdtemp
 from typing import Any
 
 from backend import config
+from backend.llm.pacing import PairedQuota
 from backend.llm.router import LLMRouter
 from backend.memory.vector_store import VectorStore
 
@@ -378,6 +379,7 @@ def recompute_summary_from_traces(
                 "fixture_digest": r.get("fixture_digest"),
                 "model_ids": r.get("model_ids") or [],
                 "protocol": r.get("protocol"),
+                "provider_quota": r.get("provider_quota", {}),
                 "config_digest": r.get("config_digest"),
                 "provider_failures": r.get("provider_failures", []),
                 "dispatch_blocked": r.get("dispatch_blocked", False),
@@ -508,9 +510,13 @@ def run_evaluation_suite(
     total_runs = len(scheduled_items)
 
     owned_router = False
+    quota = None
     if router is None and router_factory is None:
+        if paired and config.SHARED_DEPLOYMENT:
+            quota = PairedQuota()
         shared_router: LLMRouter | None = LLMRouter(
-            provider_timeout=getattr(config, "PROVIDER_TIMEOUT_SECONDS", 90)
+            provider_timeout=getattr(config, "PROVIDER_TIMEOUT_SECONDS", 90),
+            paired_quota=quota,
         )
         owned_router = True
     else:
@@ -522,6 +528,8 @@ def run_evaluation_suite(
         pair_id: str,
         pair_order: str,
     ) -> dict[str, Any]:
+        if quota is not None:
+            quota.future_arms = total_runs - len(results) - 1
         workspace = Path(mkdtemp(prefix=f"eval_ws_{goal_data['id']}_"))
         if goal_data.get("input"):
             (workspace / "input.txt").write_text(goal_data["input"], encoding="utf-8")
@@ -720,6 +728,8 @@ def run_evaluation_suite(
 
         mode_str = "with_sc" if self_correction_enabled else "no_sc"
         run_result["protocol"] = protocol
+        if quota is not None:
+            run_result["provider_quota"] = dict(quota.data)
         run_result["config_digest"] = hashlib.sha256(
             json.dumps(
                 [

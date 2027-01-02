@@ -7,7 +7,55 @@ import pytest
 
 from backend.llm import router
 from backend.llm.contracts import Reply
-from backend.llm.pacing import TokenPacer, request_size
+from backend.llm.pacing import PairedQuota, TokenPacer, request_size
+
+
+def test_daily_quota_stops_before_reserve_and_never_switches_model(monkeypatch):
+    monkeypatch.setattr(router.config, "SHARED_DEPLOYMENT", True)
+    monkeypatch.setattr(router.config, "GROQ_API_KEY", "test")
+    quota = PairedQuota()
+    quota.future_arms = 19
+    quota.observe({"x-ratelimit-remaining-requests": "10", "x-ratelimit-limit-requests": "100"})
+    instance = router.LLMRouter(paired_quota=quota)
+    reserve = Mock()
+    try:
+        assert {p.name for p in instance._providers} == {"groq"}
+        with pytest.raises(RuntimeError, match="Insufficient Groq"):
+            instance.chat([], model_tier="fast_eval", reserve_attempt=reserve)
+        reserve.assert_not_called()
+        assert quota.data["required_requests"] == 39
+        assert quota.data["stop"] == "groq_daily_request_shortfall"
+    finally:
+        instance.close()
+
+
+def test_quota_header_units_and_extra_repair_capacity():
+    now = [0.0]
+    quota = PairedQuota(clock=lambda: now[0])
+    quota.future_arms = 14
+    quota.observe({
+        "x-ratelimit-remaining-requests": "29",
+        "x-ratelimit-remaining-tokens": "700",
+        "x-ratelimit-reset-tokens": "7.66s",
+        "x-ratelimit-reset-requests": "2m59.56s",
+        "x-secret": "private",
+    })
+    assert quota.admission_delay(review=True, tokens=5000) == 8
+    assert quota.data["reset_requests_s"] == 180
+    now[0] = 9
+    assert quota.admission_delay(review=True, tokens=5000) == 0
+    with pytest.raises(RuntimeError):
+        quota.admission_delay(review=False, tokens=5000)
+    assert quota.data["required_requests"] == 30
+    assert "private" not in str(quota.data)
+
+
+def test_quota_does_not_invent_header_values():
+    quota = PairedQuota()
+    quota.observe({"x-ratelimit-remaining-requests": "unknown", "retry-after": "NaN"})
+    assert quota.data == {}
+    quota.observe({"retry-after": "128.2"}, rejected=True)
+    assert quota.data == {"retry_after_s": 129, "stop": "groq_http_429"}
 
 
 def test_measured_refund_spacing_and_unmetered_debit() -> None:

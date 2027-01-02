@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from backend import config
 from backend.llm.contracts import Provider, Reply
 from backend.llm.health import ClientKey, credential_fingerprint
+from backend.llm.pacing import PairedQuota
 
 if TYPE_CHECKING:
     from backend.llm.health import ProviderClientRegistry
@@ -78,6 +79,7 @@ class OpenAIProvider(Provider):
         self._model: str | None = None
         self._max_tokens = max_tokens
         self._client: Any = None
+        self.paired_quota: PairedQuota | None = None
         self._client_attempted = False
         self._client_registry = client_registry
         self._config_version = config_version or getattr(config, "PROVIDER_CONFIG_VERSION", "v1")
@@ -422,6 +424,18 @@ class OpenAIProvider(Provider):
         t_call = time.monotonic()
 
         def _invoke(kw: dict[str, Any]) -> Any:
+            if self.paired_quota is not None:
+                # Use the very same inference response, including streaming calls.
+                # No extra probe, SDK retry or alternate completion.
+                try:
+                    raw = self._client.chat.completions.with_raw_response.create(**kw)
+                except Exception as exc:
+                    if getattr(exc, "status_code", None) == 429:
+                        headers = getattr(getattr(exc, "response", None), "headers", {})
+                        self.paired_quota.observe(headers or {}, rejected=True)
+                    raise
+                self.paired_quota.observe(raw.headers)
+                return raw.parse()
             try:
                 return self._client.chat.completions.create(**kw)
             except TypeError as te:

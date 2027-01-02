@@ -60,14 +60,40 @@ one coding subtask with mandatory review, sandbox execution and deterministic ve
 The correction loop owns retries, with one attempt off and up to three on. A failed execution on
 a recovery task moves the next draft to repair. The test-file exercise runs through pytest and
 retains the independent hidden check. No alternative plan is generated. The per-arm limit remains
-180 seconds. The nominal range is 40–80 coder and critic calls for twenty arms reaching review,
-before any provider fallback. Check remaining request and token quotas as well as the spending cap.
+180 seconds. Twenty arms use 40–80 coder and critic calls if each draft reaches review.
+Check remaining request and token quotas as well as the spending cap.
+
+### Capacity before dispatch
+
+The hosted comparison uses only the configured Groq model for both roles in every arm. Interactive
+work keeps its normal failover. Review [your organization limits](https://console.groq.com/settings/limits)
+and recent usage before approving. A normal first pass uses 40 completions. Reserve up to 80 for
+the baseline alone, plus separate capacity for live tasks and cancellations in a full run. A
+successful standalone baseline can deplete the quota needed for a full run immediately afterward.
+For a single complete report, reserve a fresh window for `full-rigorous` without a preceding paid
+baseline. An isolated `baseline` costs less when validating only the comparison.
+
+The first real completion supplies the first quota snapshot. There is no extra inference probe.
+Before each subsequent draft or review, the runner compares the most recent daily request balance
+with the planned work remaining, including one draft and one review per later arm. Repairs are
+checked again. This check cannot reserve external quota, predict concurrent traffic or determine
+remaining daily tokens. Missing headers leave the existing local rate limiter in force.
+
+| Evidence code | Meaning and action |
+|---|---|
+| `groq_daily_request_shortfall` | Compare `remaining_requests` and `required_requests`. Wait for organization capacity to replenish. |
+| `groq_pacing_deadline` | Admission under minute limits could not fit within the allowed wait. Avoid competing workloads and inspect token usage. |
+| `groq_http_429` | The provider rejected the request. Inspect `retry_after_s`, remaining requests and token counters, then check the provider console. The failed call remains unverified. |
+
+The Groq response fields refer to [requests per day and tokens per minute](https://console.groq.com/docs/rate-limits).
+Reset intervals are snapshots in seconds, rounded up. They do not guarantee the next suite will fit.
+The benchmark does not retry a rejected inference or silently use another model.
 
 Inspect `benchmark_issues`, `unstarted_arms` and the paired counts in the stage JSON. A measured
 verification failure counts as a negative result. A blocked dispatch, timeout, unmetered request or
 incompatible pair stops further scheduling and invalidates the benchmark. No paid retry is automatic.
-After a provider incident, first confirm capacity and run a new standalone `baseline` with only
-the paid confirmation. For a complete result, use a fresh `full-rigorous` dispatch with both
+After a provider incident, confirm capacity. Use only the paid confirmation for `baseline`.
+For a complete result, use a fresh `full-rigorous` dispatch with both
 confirmations when enough quota remains. Keep evidence from separate dispatches separate.
 
 ## Stop and recover

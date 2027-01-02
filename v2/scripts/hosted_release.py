@@ -632,6 +632,9 @@ async def evaluation(cancel):
             save()
             if report["benchmark_issues"]:
                 print("Benchmark stopped", report["benchmark_issues"], flush=True)
+                for issue in report["benchmark_issues"]:
+                    if issue["quota"].get("stop"):
+                        raise GateError(issue["quota"]["stop"])
                 raise GateError("incomplete-observation")
             require(
                 summary["total_goals"] == 10

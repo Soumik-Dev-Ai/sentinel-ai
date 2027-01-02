@@ -19,7 +19,7 @@ from backend.llm.health import (
     ProviderErrorInfo,
     classify_provider_error,
 )
-from backend.llm.pacing import request_size, shared_groq
+from backend.llm.pacing import PairedQuota, request_size, shared_groq
 
 
 def _sanitize(msg: str) -> str:
@@ -55,7 +55,9 @@ class LLMRouter:
         client_registry: ProviderClientRegistry | None = None,
         circuit_registry: ProviderCircuitRegistry | None = None,
         clock: Callable[[], float] = time.monotonic,
+        paired_quota: PairedQuota | None = None,
     ) -> None:
+        self._paired_quota = paired_quota
         self._provider_timeout = float(provider_timeout or config.PROVIDER_TIMEOUT_SECONDS)
         self._clock = clock
         self._base_wall = time.time()
@@ -100,12 +102,20 @@ class LLMRouter:
             for tier, models in config.MODEL_TIERS.items():
                 self._tier_providers[tier] = []
                 for spec in models:
+                    if paired_quota is not None and spec["provider"] != "groq":
+                        continue
                     provider = self._make_provider(
                         str(spec["provider"]),
                         str(spec.get("reasoning_type", "logical")),
                         client_registry=self._client_registry,
                     )
                     if provider is not None:
+                        if paired_quota is not None:
+                            from backend.llm.groq_provider import GroqProvider
+
+                            if not isinstance(provider, GroqProvider):
+                                raise ValueError("Paired evaluation requires the Groq provider")
+                            provider.paired_quota = paired_quota
                         self._tier_providers[tier].append(
                             {
                                 "provider": provider,
@@ -264,16 +274,25 @@ class LLMRouter:
             # tiers and evaluation routers draw on the same deployed Groq quota.
             debit = 0
             if provider_inst.name == "groq" and config.SHARED_DEPLOYMENT:
+                size = request_size(messages, tools, response_schema)
+                if self._paired_quota is not None:
+                    delay = self._paired_quota.admission_delay(
+                        review=model_tier == "fast_eval", tokens=size
+                    )
+                    if delay:
+                        shared_groq.backoff(delay)
                 allowance = 125.0
                 if overall_deadline is not None:
                     allowance = min(allowance, overall_deadline - self._clock())
                 try:
                     debit = shared_groq.acquire(
-                        request_size(messages, tools, response_schema),
+                        size,
                         cancel_event,
                         time.monotonic() + allowance,
                     )
                 except TimeoutError:
+                    if self._paired_quota is not None:
+                        self._paired_quota.data["stop"] = "groq_pacing_deadline"
                     error_chain.append("groq skipped: insufficient quota before deadline")
                     continue
 

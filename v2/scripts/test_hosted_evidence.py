@@ -92,6 +92,24 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(issue["codes"], ["rate_limit", "dispatch_blocked", "no_model"])
         self.assertEqual(issue["goal"], "unknown")
 
+    def test_actual_incident_and_capacity_guard(self):
+        row = {**self.arms[0], "model_ids": ["primary", "fallback"],
+               "provider_failures": ["rate_limit"],
+               "usage": {**self.usage, "has_unknown_usage": True}}
+        self.assertEqual(
+            benchmark_issues([row])[0]["codes"], ["rate_limit", "mixed_models", "incomplete_usage"]
+        )
+        with self.assertRaises(GateError):
+            benchmark([row, *self.arms[1:]], self.counts)
+        quota = {"stop": "groq_daily_request_shortfall", "required_requests": 39,
+                 "remaining_requests": 10, "retry_after_s": "secret", "extra": "private"}
+        issue = benchmark_issues([{**self.arms[0], "provider_quota": quota}])[0]
+        self.assertEqual(issue["quota"], {"stop": "groq_daily_request_shortfall",
+                                         "required_requests": 39, "remaining_requests": 10})
+        with self.assertRaises(GateError):
+            benchmark([{**r, "model_ids": ["second"]} for r in self.arms[:2]]
+                      + self.arms[2:], self.counts)
+
     def test_incomplete_billing(self):
         for key, value in (
             ("estimated_tokens", 1),

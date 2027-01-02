@@ -3,11 +3,72 @@
 from __future__ import annotations
 
 import json
+import math
+import re
 import threading
 import time
 from collections import deque
 from collections.abc import Callable
 from typing import Any
+
+
+def _seconds(value: str) -> float | None:
+    """Groq sends durations such as 2m59.56s and decimal Retry-After seconds."""
+    if not value or len(value) > 48:
+        return None
+    parts = re.findall(r"(\d+(?:\.\d+)?)(ms|[smhd])", value)
+    if parts and "".join(n + u for n, u in parts) == value:
+        scale = {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400}
+        return sum(float(n) * scale[u] for n, u in parts)
+    return float(value) if re.fullmatch(r"\d+(?:\.\d+)?", value) else None
+
+
+class PairedQuota:
+    """Per-suite admission for serial Groq evaluations. Never estimates billed usage."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self.clock = clock
+        self.observed_at = 0.0
+        self.future_arms = 0
+        self.data: dict[str, int | str] = {}
+
+    def observe(self, headers: Any, *, rejected: bool = False) -> None:
+        self.observed_at = self.clock()
+        # Never persist arbitrary headers, error bodies, IDs or credentials.
+        for dimension in ("requests", "tokens"):
+            for kind in ("limit", "remaining"):
+                key = f"{kind}_{dimension}"
+                value = str(headers.get(f"x-ratelimit-{kind}-{dimension}", ""))
+                if re.fullmatch("[0-9]{1,12}", value):
+                    self.data[key] = int(value)
+                else:
+                    self.data.pop(key, None)
+            duration = _seconds(str(headers.get(f"x-ratelimit-reset-{dimension}", "")))
+            key = f"reset_{dimension}_s"
+            if duration is None:
+                self.data.pop(key, None)
+            else:
+                self.data[key] = math.ceil(duration)
+        if rejected:
+            self.data["stop"] = "groq_http_429"
+            retry = _seconds(str(headers.get("retry-after", "")))
+            if retry is not None:
+                self.data["retry_after_s"] = math.ceil(retry)
+
+    def admission_delay(self, *, review: bool, tokens: int) -> float:
+        # One draft + review per future arm. Each extra repair is checked again.
+        needed = 2 * self.future_arms + (1 if review else 2)
+        remaining = self.data.get("remaining_requests")
+        if isinstance(remaining, int) and remaining < needed:
+            self.data.update(stop="groq_daily_request_shortfall", required_requests=needed)
+            raise RuntimeError("Insufficient Groq request allowance for paired benchmark")
+        # A low TPM balance can recover inside an arm. Respect the provider's
+        # reset time as well as the process-wide rolling window and cancellation.
+        balance = self.data.get("remaining_tokens")
+        reset = self.data.get("reset_tokens_s")
+        if isinstance(balance, int) and isinstance(reset, int) and balance < tokens:
+            return max(0.0, self.observed_at + reset - self.clock())
+        return 0.0
 
 
 class TokenPacer:

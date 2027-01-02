@@ -13,6 +13,22 @@ from hosted_authorization import GateError
 PAIRED_PROTOCOL = "paired-single-task-v1"
 
 
+def quota_evidence(row):
+    """Only publish numeric counters and reviewed issue labels."""
+    values = row.get("provider_quota") or {}
+    fields = (
+        "limit_requests", "remaining_requests", "reset_requests_s",
+        "limit_tokens", "remaining_tokens", "reset_tokens_s",
+        "required_requests", "retry_after_s",
+    )
+    result = {k: values[k] for k in fields if type(values.get(k)) is int and values[k] >= 0}
+    if values.get("stop") in (
+        "groq_daily_request_shortfall", "groq_http_429", "groq_pacing_deadline"
+    ):
+        result["stop"] = values["stop"]
+    return result
+
+
 def benchmark_issues(rows):
     """Keep bounded diagnostics even when the evidence gate rejects a partial run."""
     issues = []
@@ -23,8 +39,13 @@ def benchmark_issues(rows):
         ][:6]
         if row.get("dispatch_blocked"):
             codes.append("dispatch_blocked")
+        quota = quota_evidence(row)
+        if "stop" in quota:
+            codes.append(quota["stop"])
         if not row.get("model_ids"):
             codes.append("no_model")
+        elif len(row["model_ids"]) != 1:
+            codes.append("mixed_models")
         if row.get("protocol") != PAIRED_PROTOCOL or not row.get("config_digest"):
             codes.append("invalid_protocol")
         status = row.get("status")
@@ -49,6 +70,7 @@ def benchmark_issues(rows):
                 "goal": goal if goal in {f"goal_{n}" for n in range(1, 11)} else "unknown",
                 "enabled": row.get("self_correction_enabled") is True,
                 "codes": codes,
+                "quota": quota,
                 "measured_tokens": int(usage.get("measured_tokens") or 0),
             })
     return issues
@@ -89,6 +111,8 @@ def benchmark(rows, counts):
         raise GateError("incomplete-observation")
     if len({r["config_digest"] for r in rows}) != 1:
         raise GateError("unmatched-config")
+    if len({r["model_ids"][0] for r in rows}) != 1:
+        raise GateError("unmatched-model")
     groups = {}
     evidence = []
     for r in rows:
@@ -113,6 +137,7 @@ def benchmark(rows, counts):
             "fixture_digest": r["fixture_digest"],
             "acceptance_digest": r["acceptance_digest"],
             "models": sorted(r["model_ids"]),
+            "quota": quota_evidence(r),
             **measured(r["usage"]),
         }
         groups[key][arm] = item
