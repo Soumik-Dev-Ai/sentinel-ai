@@ -10,6 +10,49 @@ from pathlib import Path
 
 from hosted_authorization import GateError
 
+PAIRED_PROTOCOL = "paired-single-task-v1"
+
+
+def benchmark_issues(rows):
+    """Keep bounded diagnostics even when the evidence gate rejects a partial run."""
+    issues = []
+    for row in rows:
+        codes = [
+            code for code in row.get("provider_failures", [])
+            if code in ("timeout", "rate_limit", "auth_permanent", "bad_request", "transient")
+        ][:6]
+        if row.get("dispatch_blocked"):
+            codes.append("dispatch_blocked")
+        if not row.get("model_ids"):
+            codes.append("no_model")
+        if row.get("protocol") != PAIRED_PROTOCOL or not row.get("config_digest"):
+            codes.append("invalid_protocol")
+        status = row.get("status")
+        if status in ("timed_out", "cancelled"):
+            codes.append(status)
+        elif not (
+            (status == "succeeded" and row.get("verification") == "passed")
+            or (
+                status == "failed" and row.get("verification") == "failed"
+                and str(row.get("reason")).startswith("verification_failed:")
+            )
+        ):
+            codes.append("incomplete_outcome")
+        usage = row.get("usage") or {}
+        try:
+            measured(usage)
+        except GateError:
+            codes.append("incomplete_usage")
+        if codes:
+            goal = row.get("goal_id")
+            issues.append({
+                "goal": goal if goal in {f"goal_{n}" for n in range(1, 11)} else "unknown",
+                "enabled": row.get("self_correction_enabled") is True,
+                "codes": codes,
+                "measured_tokens": int(usage.get("measured_tokens") or 0),
+            })
+    return issues
+
 
 def stats(values):
     ordered = sorted(values)
@@ -42,6 +85,10 @@ def measured(usage):
 
 def benchmark(rows, counts):
     """Match arms independently so a missing, duplicated or incompatible pair fails closed."""
+    if benchmark_issues(rows):
+        raise GateError("incomplete-observation")
+    if len({r["config_digest"] for r in rows}) != 1:
+        raise GateError("unmatched-config")
     groups = {}
     evidence = []
     for r in rows:
@@ -208,7 +255,7 @@ def publish(reports, plan, profile, directory=Path("evidence")):
             p = r["paired"]
             b = r["benchmark"]
             lines += [
-                f"- Matched benchmark verified {p['verified_on']}/10 with correction and "
+                f"- {PAIRED_PROTOCOL} verified {p['verified_on']}/10 with correction and "
                 f"{p['verified_off']}/10 without ({p['delta_pp']:+d} percentage points).",
                 f"- {b['rescued_on_vs_off']} improved and {b['regressed_on_vs_off']} "
                 f"regressed. Mean duration {p['mean_arm_s']} s across 20 arms, {p['tokens']} "
@@ -270,7 +317,8 @@ def publish(reports, plan, profile, directory=Path("evidence")):
             p = reports[-1]["paired"]
             lines += [
                 "",
-                f"Compared ten paired tasks and verified {p['verified_on']}/10 with "
+                f"Compared ten paired tasks ({PAIRED_PROTOCOL}) and verified "
+                f"{p['verified_on']}/10 with "
                 f"correction and {p['verified_off']}/10 without ({p['delta_pp']:+d} points).",
             ]
     if not complete:

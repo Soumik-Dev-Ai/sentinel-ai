@@ -8,7 +8,15 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from hosted_authorization import GateError
-from hosted_evidence import benchmark, measured, publish, stats, workload
+from hosted_evidence import (
+    PAIRED_PROTOCOL,
+    benchmark,
+    benchmark_issues,
+    measured,
+    publish,
+    stats,
+    workload,
+)
 
 
 class EvidenceTests(unittest.TestCase):
@@ -32,6 +40,9 @@ class EvidenceTests(unittest.TestCase):
                         "pair_id": str(index),
                         "goal_id": str(index),
                         "fixture_digest": "a",
+                        "protocol": PAIRED_PROTOCOL,
+                        "config_digest": "config",
+                        "reason": None if ok else "verification_failed:nonzero_exit",
                         "acceptance_digest": "b",
                         "model_ids": ["model"],
                         "self_correction_enabled": enabled,
@@ -61,6 +72,10 @@ class EvidenceTests(unittest.TestCase):
     def test_incompatible_pairs(self):
         for key, value in (
             ("model_ids", ["other"]),
+            ("config_digest", "different"),
+            ("protocol", None),
+            ("dispatch_blocked", True),
+            ("status", "timed_out"),
             ("fixture_digest", "other"),
             ("self_correction_enabled", False),
             ("provenance", "simulated"),
@@ -69,6 +84,13 @@ class EvidenceTests(unittest.TestCase):
                 benchmark([{**self.arms[0], key: value}, *self.arms[1:]], self.counts)
         with self.assertRaises(GateError):
             benchmark(self.arms, {**self.counts, "rescued_on_vs_off": 3})
+
+    def test_diagnostics_exclude_raw_errors(self):
+        row = {**self.arms[0], "provider_failures": ["rate_limit", "secret detail"],
+               "dispatch_blocked": True, "model_ids": [], "goal_id": "private"}
+        issue, = benchmark_issues([row])
+        self.assertEqual(issue["codes"], ["rate_limit", "dispatch_blocked", "no_model"])
+        self.assertEqual(issue["goal"], "unknown")
 
     def test_incomplete_billing(self):
         for key, value in (

@@ -337,6 +337,7 @@ class MultiAgentPipeline:
         self._owner_id = owner_id
         self._project_id = str(self._cfg.get("project_id") or "default")
         self._eval_arm = str(self._cfg.get("eval_arm") or "")
+        self._run_events: list[dict[str, Any]] = []
         self._attempt_history = []
         self._path_history = []
         self._asked = set()
@@ -371,6 +372,8 @@ class MultiAgentPipeline:
             except Exception as exc:
                 res = self._final_result(False, goal, "Run failed.", {})
                 res["reason"] = "stage_error:" + type(exc).__name__
+                if self._eval_arm:
+                    self._stop_reason = self._stop_reason or "stage_error"
 
             raw_status: Status = "succeeded" if res["success"] else "failed"
             if self._cancelled.is_set():
@@ -522,6 +525,15 @@ class MultiAgentPipeline:
             verification_report=verif_report.model_dump(),
             acceptance_digest=spec.spec_digest,
             provenance="live",
+            provider_failures=[
+                event["category"] for event in self._run_events
+                if event.get("category") in {
+                    "timeout", "rate_limit", "auth_permanent", "bad_request", "transient"
+                }
+            ],
+            dispatch_blocked=any(
+                event.get("category") == "dispatch_blocked" for event in self._run_events
+            ),
             reason=reason,
             attempt_history=self._attempt_history,
             path_history=self._path_history,
@@ -624,7 +636,7 @@ class MultiAgentPipeline:
         ctx.scratch["owner_id"] = getattr(self, "_owner_id", "local")
         ctx.scratch["project_id"] = getattr(self, "_project_id", "default")
         ctx.scratch["eval_arm"] = getattr(self, "_eval_arm", "")
-        ctx.scratch["provider_events"] = []
+        ctx.scratch["provider_events"] = self._run_events
         ctx.scratch["source_revisions"] = []
         ctx.scratch["output_artifacts"] = {}
         ctx.scratch["artifact_records"] = {}
@@ -768,7 +780,22 @@ class MultiAgentPipeline:
 
         plan: dict[str, Any]
         subtasks: list[dict[str, Any]]
-        if used_direct_route:
+        paired = self._eval_arm in {"ON", "OFF"} and (
+            self._cfg.get("eval_protocol") == "paired-single-task-v1"
+        )
+        if paired:
+            # Keep the same unit of work in both arms. The correction loop
+            # owns retries, including deliberate failure and repair tasks.
+            subtasks = [{"id": "S1", "desc": goal, "agent": "coder", "model_tier": "coding"}]
+            if self._cfg.get("eval_test_path"):
+                subtasks[0]["filename"] = self._cfg["eval_test_path"]
+                subtasks[0]["eval_test_path"] = self._cfg["eval_test_path"]
+            plan = {
+                "chosen_path": {"id": "PAIRED_SINGLE_TASK", "steps": [goal]},
+                "all_paths": [],
+                "subtasks": subtasks,
+            }
+        elif used_direct_route:
             tier_model = "fast_eval" if route_tier == "simple" else "coding"
             subtasks = [
                 {
@@ -854,7 +881,7 @@ class MultiAgentPipeline:
                 and not aborted
             )
 
-            if success or aborted or not bool(self._cfg.get("self_correction_enabled", True)):
+            if paired or success or aborted or not self._cfg.get("self_correction_enabled", True):
                 break
 
             # Escalate failed direct complexity route to full ToT planning once (T46).
@@ -1174,6 +1201,8 @@ class MultiAgentPipeline:
                 if not bool(self._cfg.get("self_correction_enabled", True))
                 else int(self._cfg["max_retries_per_subtask"])
             )
+            recovery_task = bool(self._cfg.get("eval_recovery_task"))
+            observed_failure = False
             while attempt < max_retries:
                 if self._cancelled.is_set() or self._stop_reason:
                     aborted = True
@@ -1204,12 +1233,17 @@ class MultiAgentPipeline:
                     break
 
                 # --- Coder ---
+                if observed_failure:
+                    ctx.subtask_desc = (
+                        "The sandbox has run the initial version. Repair the observed failure "
+                        "now and return the corrected file. Do not recreate the initial defect."
+                    )
                 if attempt > 1:
                     ctx.scratch["repair_calls"] = int(ctx.scratch.get("repair_calls", 0)) + 1
                 coder_node = f"{subtask_id}_coder_{attempt}"
                 coder_outcome = self.coder.run(
                     ctx,
-                    subtask_desc=subtask_desc,
+                    subtask_desc=ctx.subtask_desc,
                     filename_hint=subtask.get("filename")
                     or self._infer_filename_hint(subtask_desc, goal),
                     prior_failures=prior_failures,
@@ -1314,6 +1348,8 @@ class MultiAgentPipeline:
                         node_id=exec_node,
                         attempt_id=self.bus.attempt_id,
                     )
+                if recovery_task and exec_outcome.get("exit_code") not in (None, 0):
+                    observed_failure = True
                 elif schedule == "overlapped" and any(
                     v.severity == "critical" for v in pre_violations
                 ):
@@ -1866,6 +1902,9 @@ class MultiAgentPipeline:
             subtask.get("language") or EXT_RUNTIME_MAP.get(Path(filename).suffix.lower(), "python")
         )
         out_list = list(outputs or [])
+        if subtask.get("eval_test_path") and self._cfg.get("eval_test_path"):
+            test_mode = True
+            test_path = self._cfg["eval_test_path"]
         force_rerun = bool(
             subtask.get("force_rerun")
             or subtask.get("nondeterministic")

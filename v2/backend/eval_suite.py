@@ -266,6 +266,14 @@ def compare_paired_runs(
             excl.append({"goal_id": gid, "reason": "incomplete_pair"})
             continue
         on_r, off_r = arms[True], arms[False]
+        if any(r.get("protocol") == "paired-single-task-v1" for r in arms.values()) and (
+            not all(_complete_observation(r) for r in arms.values())
+            or on_r.get("protocol") != off_r.get("protocol")
+            or on_r.get("acceptance_digest") != off_r.get("acceptance_digest")
+            or sorted(on_r["model_ids"]) != sorted(off_r["model_ids"])
+        ):
+            excl.append({"goal_id": gid, "reason": "incomplete_observation"})
+            continue
         if any(on_r.get(k) != off_r.get(k) for k in ("goal_id", "fixture_digest", "config_digest")):
             excl.append({"goal_id": gid, "reason": "incompatible_pair"})
             continue
@@ -369,6 +377,10 @@ def recompute_summary_from_traces(
                 "acceptance_digest": r.get("acceptance_digest"),
                 "fixture_digest": r.get("fixture_digest"),
                 "model_ids": r.get("model_ids") or [],
+                "protocol": r.get("protocol"),
+                "config_digest": r.get("config_digest"),
+                "provider_failures": r.get("provider_failures", []),
+                "dispatch_blocked": r.get("dispatch_blocked", False),
                 "steps": r.get("steps", 0),
                 "self_corrections": r.get("self_corrections", 0),
                 "provider_switches": r.get("provider_switches", 0),
@@ -405,6 +417,31 @@ def regenerate_summary_from_dir(run_dir: Path) -> dict[str, Any]:
     return summary
 
 
+def _complete_observation(row: dict[str, Any]) -> bool:
+    """Keep negative solutions, never score missing measurements or interrupted work."""
+    usage = row.get("usage") or {}
+    return bool(
+        row.get("model_ids")
+        and not row.get("dispatch_blocked")
+        and not row.get("provider_failures")
+        and row.get("provenance") == "live"
+        and (
+            (row.get("status"), row.get("verification")) == ("succeeded", "passed")
+            or (
+                (row.get("status"), row.get("verification")) == ("failed", "failed")
+                and str(row.get("reason")).startswith("verification_failed:")
+            )
+        )
+        and usage.get("cost_verified") is True
+        and usage.get("has_unknown_usage") is False
+        and usage.get("has_unknown_cost") is False
+        and usage.get("estimated_tokens") == 0
+        and usage.get("pending_reserved_tokens") == 0
+        and usage.get("measured_tokens", 0) > 0
+        and usage.get("total_tokens") == usage["measured_tokens"]
+    )
+
+
 def run_evaluation_suite(
     report_dir: Path | str,
     on_progress: Any = None,
@@ -430,6 +467,10 @@ def run_evaluation_suite(
     from backend.eval.registry import load_default_10_suite
     from backend.execution.workspace import normalize_logical_path, validate_identifier
 
+    protocol = (pipeline_config or {}).get("eval_protocol")
+    paired = protocol == "paired-single-task-v1"
+    if paired and (custom_goals is not None or max_workers != 1):
+        raise ValueError("Paired single-task evaluation requires the serial default suite")
     goals_to_run = custom_goals or [g.to_goal_dict() for g in load_default_10_suite()]
     if not custom_goals:
         for task in goals_to_run:
@@ -556,6 +597,10 @@ def run_evaluation_suite(
                     "human_review_enabled": False,
                     "project_id": str(goal_data.get("suite_id") or "eval"),
                     "eval_arm": arm_label,
+                    "eval_recovery_task": paired and goal_data["id"] in {"goal_5", "goal_7"},
+                    "eval_test_path": (
+                        "test_math.py" if paired and goal_data["id"] == "goal_7" else None
+                    ),
                 },
             )
             if cancel_event is not None and cancel_event.is_set():
@@ -577,8 +622,6 @@ def run_evaluation_suite(
             timing = result.get("timing") or {}
             counters = timing.get("counters") or {}
             model_ids = _extract_model_ids(result)
-            if not model_ids and arm_router is not None and arm_router.last_successful_model:
-                model_ids = [arm_router.last_successful_model]
 
             legacy_steps = [
                 {
@@ -613,6 +656,8 @@ def run_evaluation_suite(
                 "reason": result.get("reason"),
                 "run_id": result.get("run_id"),
                 "model_ids": model_ids,
+                "provider_failures": result.get("provider_failures", []),
+                "dispatch_blocked": result.get("dispatch_blocked", False),
                 "usage": usage,
                 "timing": timing,
                 "provider_switches": int(counters.get("provider_switches") or 0),
@@ -674,6 +719,7 @@ def run_evaluation_suite(
             shutil.rmtree(workspace, ignore_errors=True)
 
         mode_str = "with_sc" if self_correction_enabled else "no_sc"
+        run_result["protocol"] = protocol
         run_result["config_digest"] = hashlib.sha256(
             json.dumps(
                 [
@@ -715,6 +761,16 @@ def run_evaluation_suite(
                         on_progress(
                             len(results), total_runs, res["goal_id"], res["self_correction_enabled"]
                         )
+                    # No additional paid work once a strict comparison is impossible.
+                    # A measured, verified-negative solution remains a valid observation.
+                    if paired and (
+                        not _complete_observation(res)
+                        or (
+                            len(results) % 2 == 0
+                            and compare_paired_runs(results[-2:])["excluded_count"]
+                        )
+                    ):
+                        pending = iter(())
     finally:
         if owned_router and shared_router is not None:
             close_fn = getattr(shared_router, "close", None)

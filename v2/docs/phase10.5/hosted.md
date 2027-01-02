@@ -49,6 +49,27 @@ If blocked, inspect the authorization step and the error code in hosted-result.j
 | H06 | eval-cancel | One custom evaluation with up to two arms. Check foreign cancellation denial, owner acknowledgement, same job ID, cancelled state and drain. |
 | H06 | baseline | One full default suite of ten goals and twenty arms. Allow up to 35 minutes of polling. Require ten complete pairs with fixture, acceptance and model evidence, no exclusions or unknown-cost pairs. Recompute from private raw traces before freezing this baseline. Pair completeness alone says nothing about quality gains. |
 
+### H06 benchmark protocol
+
+The hosted baseline requests `paired-single-task-v1` explicitly. Use it to compare correction on
+and off for the ten canonical tasks. Keep its results separate from earlier planner-inclusive
+benchmarks. Interactive runs, ordinary evaluation requests and custom suites retain their planner.
+
+Both arms receive the same full goal, isolated workspace, inputs and acceptance checks. Each uses
+one coding subtask with mandatory review, sandbox execution and deterministic verification.
+The correction loop owns retries, with one attempt off and up to three on. A failed execution on
+a recovery task moves the next draft to repair. The test-file exercise runs through pytest and
+retains the independent hidden check. No alternative plan is generated. The per-arm limit remains
+180 seconds. The nominal range is 40–80 coder and critic calls for twenty arms reaching review,
+before any provider fallback. Check remaining request and token quotas as well as the spending cap.
+
+Inspect `benchmark_issues`, `unstarted_arms` and the paired counts in the stage JSON. A measured
+verification failure counts as a negative result. A blocked dispatch, timeout, unmetered request or
+incompatible pair stops further scheduling and invalidates the benchmark. No paid retry is automatic.
+After a provider incident, first confirm capacity and run a new standalone `baseline` with only
+the paid confirmation. For a complete result, use a fresh `full-rigorous` dispatch with both
+confirmations when enough quota remains. Keep evidence from separate dispatches separate.
+
 ## Stop and recover
 
 Proposed provisional limits require owner review before dispatch. Any unexpected HTTP response including 429 or 5xx, redirect on the direct API client, timeout, wrong owner, changed revision, UI failure or bad artifact fails its stage. Load workers stop on any read over 5 s. Reject each window if fewer than five samples, p95 above 1500 ms or p99 above 3000 ms. Percentiles use nearest rank. Report counts and raw samples, especially for sparse routes. Do not infer tail capacity from small windows. Require cancellation completion within ten seconds of waiting and a drained pool within the 30 s polling budget. Compare observed click-to-ack and drain times separately. Review real service SLOs and use stricter thresholds if applicable.

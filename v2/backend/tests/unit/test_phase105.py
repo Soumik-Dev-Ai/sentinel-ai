@@ -57,6 +57,59 @@ def test_early_timeout_fallback_reserves_and_bounds_each_call(tmp_path):
         router.close()
 
 
+def test_admission_failure_has_no_provider_charge(tmp_path):
+    router = LLMRouter(providers=[SimpleNamespace(name="disabled", is_configured=False)])
+    cost = CostTracker(budget=TokenBudget(max_total_tokens=100))
+    ctx = AgentContext("task", [], tmp_path, router, EventBus(), cost, None)
+    try:
+        with pytest.raises(RuntimeError, match="exhausted"):
+            Agent()._llm_chat(ctx, [{"role": "user", "content": "hello"}], stream=False)
+        snap = cost.snapshot()
+        assert snap["calls"] == snap["estimated_tokens"] == snap["pending_reserved_tokens"] == 0
+        assert ctx.scratch["provider_events"] == [{"category": "dispatch_blocked"}]
+    finally:
+        router.close()
+
+
+def test_paired_protocol_keeps_negative_then_stops_on_blocked_arm(tmp_path, monkeypatch):
+    from backend.orchestrator.pipeline import MultiAgentPipeline
+
+    calls = []
+
+    def run(self, **kwargs):
+        calls.append(self._cfg["eval_arm"])
+        if len(calls) > 1:
+            return {"dispatch_blocked": True, "reason": "stage_error"}
+        return {
+            "status": "failed",
+            "verification": "failed",
+            "reason": "verification_failed:nonzero_exit",
+            "usage": {
+                "models": ["actual"],
+                "cost_verified": True,
+                "has_unknown_usage": False,
+                "has_unknown_cost": False,
+                "estimated_tokens": 0,
+                "pending_reserved_tokens": 0,
+                "measured_tokens": 10,
+                "total_tokens": 10,
+                "total_cost_usd": 0.001,
+            },
+        }
+
+    monkeypatch.setattr(MultiAgentPipeline, "run", run)
+    summary = run_evaluation_suite(
+        tmp_path,
+        router=SimpleNamespace(last_successful_model="stale"),
+        pipeline_config={"eval_protocol": "paired-single-task-v1"},
+    )
+    assert calls == ["OFF", "ON"]
+    assert summary["unstarted_arms"] == 18
+    assert summary["paired_comparison"]["excluded_count"] == 1
+    assert summary["paired_comparison"]["paired_count"] == 0
+    assert [r["model_ids"] for r in summary["runs"]] == [["actual"], []]
+
+
 def test_dollar_cap_clamps_output_and_blocks_parallel_overcommit():
     cost = CostTracker(budget=TokenBudget(max_total_cost_usd=0.01))
     res = cost.reserve(

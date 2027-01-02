@@ -14,7 +14,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from tempfile import mkdtemp
-from typing import Any
+from typing import Any, Literal
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
@@ -929,6 +929,7 @@ def get_shared_eval_state(owner_id: str | None = None) -> dict[str, Any]:
 
 class RunEvalRequest(BaseModel):
     custom_goals: list[dict[str, Any]] | None = None
+    protocol: Literal["paired-single-task-v1"] | None = None
 
 
 @app.post("/api/evaluations/run")
@@ -936,6 +937,9 @@ def start_evaluation(request: Request, req: RunEvalRequest | None = None) -> dic
     principal = _authenticate_http(request)
     access = _access()
     custom_goals = req.custom_goals if req else None
+    protocol = req.protocol if req else None
+    if protocol and custom_goals is not None:
+        raise HTTPException(status_code=400, detail="Paired protocol requires the default suite")
     if custom_goals is not None:
         if len(custom_goals) > access.quotas.max_custom_goals:
             raise HTTPException(status_code=400, detail="Too many custom goals")
@@ -995,6 +999,7 @@ def start_evaluation(request: Request, req: RunEvalRequest | None = None) -> dic
                 EVAL_DIR,
                 on_progress=_progress,
                 custom_goals=custom_goals,
+                pipeline_config={"eval_protocol": protocol} if protocol else None,
                 cancel_event=stop,
                 owner_id=principal.user_id,
             )

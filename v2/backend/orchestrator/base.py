@@ -198,10 +198,11 @@ class Agent:
         active_provider = ""
         active_model = ""
         active_cap = 0
+        reservations = 0
         root_id = call_id
 
         def reserve_attempt(provider: Any, identity: str) -> int:
-            nonlocal call_id, active_provider, active_model, active_cap
+            nonlocal call_id, active_provider, active_model, active_cap, reservations
             if active_cap:
                 ctx.cost.reconcile(
                     call_id,
@@ -228,6 +229,7 @@ class Agent:
                 clamp=True,
             )
             active_cap = reservation.max_output_tokens
+            reservations += 1
             return active_cap
 
         lifecycle = ctx.scratch.get("lifecycle_tracker")
@@ -260,7 +262,9 @@ class Agent:
                 reply = ctx.router.chat(messages, **opts)
             except Exception as exc:
                 failed_call = True
-                if not isinstance(exc, BudgetExceededError):
+                # Admission (pacing, circuit, cancellation) can fail before a
+                # provider has been selected. There is no usage to estimate then.
+                if active_cap and not isinstance(exc, BudgetExceededError):
                     if lifecycle is not None:
                         lifecycle.inc_counter("provider_failures", 1)
                     ctx.cost.reconcile(
@@ -273,8 +277,10 @@ class Agent:
                         usage_provenance="estimated",
                         failed=True,
                     )
-                else:
+                elif active_cap:
                     ctx.cost.release(call_id)
+                elif not reservations and not isinstance(exc, BudgetExceededError):
+                    run_provider_events.append({"category": "dispatch_blocked"})
                 raise
             finally:
                 if lifecycle is not None:
@@ -286,8 +292,12 @@ class Agent:
                     lifecycle.record_interval(
                         stage, t0, time.monotonic(), attempt_id=ctx.subtask_id or None
                     )
-                    lifecycle.inc_counter("model_calls", 1)
-                    delta_sw = max(0, len(run_provider_events) - pre_event_len)
+                    if reservations:
+                        lifecycle.inc_counter("model_calls", reservations)
+                    delta_sw = sum(
+                        event.get("category") != "dispatch_blocked"
+                        for event in run_provider_events[pre_event_len:]
+                    )
                     if delta_sw:
                         lifecycle.inc_counter("provider_switches", delta_sw)
 

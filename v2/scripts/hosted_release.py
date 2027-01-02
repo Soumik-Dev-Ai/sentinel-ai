@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from hosted_authorization import SUITES, GateError, validate
-from hosted_evidence import benchmark, measured, publish, stats
+from hosted_evidence import PAIRED_PROTOCOL, benchmark, benchmark_issues, measured, publish, stats
 from playwright.async_api import async_playwright, expect
 
 UI = "https://sentinel-ai-private.vercel.app"
@@ -577,7 +577,7 @@ async def evaluation(cancel):
             ]
         }
         if cancel
-        else {}
+        else {"protocol": PAIRED_PROTOCOL}
     )
     job = await api("/api/evaluations/run", body=body)
     require(job["status"] == "started", "eval-start")
@@ -614,6 +614,9 @@ async def evaluation(cancel):
             summary = full["last_result"]
             pairs = summary["paired_comparison"]
             rows = summary["runs"]
+            report["protocol"] = PAIRED_PROTOCOL
+            report["unstarted_arms"] = summary["unstarted_arms"]
+            report["benchmark_issues"] = benchmark_issues(rows)
             report["benchmark"] = {
                 k: pairs[k]
                 for k in (
@@ -626,8 +629,13 @@ async def evaluation(cancel):
                     "regressed_on_vs_off",
                 )
             }
+            save()
+            if report["benchmark_issues"]:
+                print("Benchmark stopped", report["benchmark_issues"], flush=True)
+                raise GateError("incomplete-observation")
             require(
                 summary["total_goals"] == 10
+                and summary["unstarted_arms"] == 0
                 and len(rows) == 20
                 and pairs["paired_count"] == 10
                 and not pairs["excluded_count"]
